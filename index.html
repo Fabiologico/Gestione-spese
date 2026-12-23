@@ -1800,8 +1800,8 @@ notify pgrst, 'reload schema';`;
         supported: false,
         apkVersionCode: 56,
         apkVersionName: '1.23.0',
-        activeVersionCode: 66,
-        activeVersionName: '1.25.0',
+        activeVersionCode: 67,
+        activeVersionName: '1.26.0',
         isOtaActive: false,
         autoUpdate: true,
         status: 'idle',
@@ -5120,6 +5120,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const [, m] = currentMonthKey().split('-').map(Number);
           return String(m === 1 ? 12 : m - 1).padStart(2, '0');
         })(), // 'all' | '01'..'12'
+        ovAccountFilters: [], // array of 'acc:<id>' | 'sub:<accId>:<subId>'
+        ovCategoryFilters: [], // array of 'cat:<id>' | 'scat:<catId>:<scid>'
         expandedOverviewCat: null,
         expandedAccounts: new Set(data.accounts.map(a => a.id)),
 
@@ -5127,8 +5129,24 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         txSearch: '',
         txStatusFilter: 'all', // 'all' | 'pending' | 'posted'
         txType: 'all',
-        txAccountFilter: 'all',
-        txCategoryFilter: 'all',
+        txAccountFilters: [], // array of 'acc:<id>' | 'sub:<accId>:<subId>'
+        txCategoryFilters: [], // array of 'cat:<id>' | 'scat:<catId>:<scid>'
+        get txAccountFilter() {
+          if (!Array.isArray(this.txAccountFilters) || this.txAccountFilters.length === 0) return 'all';
+          return this.txAccountFilters[0];
+        },
+        set txAccountFilter(val) {
+          const s = String(val || 'all').trim();
+          this.txAccountFilters = (!s || s === 'all') ? [] : [s];
+        },
+        get txCategoryFilter() {
+          if (!Array.isArray(this.txCategoryFilters) || this.txCategoryFilters.length === 0) return 'all';
+          return this.txCategoryFilters[0];
+        },
+        set txCategoryFilter(val) {
+          const s = String(val || 'all').trim();
+          this.txCategoryFilters = (!s || s === 'all') ? [] : [s];
+        },
         txYear: 'all',
         txMonthNum: 'all',
         txSort: 'date_desc', // 'date_desc' | 'date_asc' | 'amount_asc' | 'amount_desc' | 'desc_asc' | 'desc_desc'
@@ -5307,7 +5325,299 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         };
       }
 
-      function computeNetWorthSeries(range = 'all', maxDateISO = null, customBounds = null) {
+      function buildAccountFilterMatcher(tokens) {
+        const list = Array.isArray(tokens) ? tokens.filter(Boolean) : (tokens && tokens !== 'all' ? [tokens] : []);
+        if (list.length === 0) {
+          return {
+            active: false,
+            accIds: new Set(),
+            subKeys: new Set(),
+            subIds: new Set(),
+            matchesEnd: () => true,
+            matchesTx: () => true,
+          };
+        }
+        const accIds = new Set();
+        const subKeys = new Set();
+        const subIds = new Set();
+        for (const tok of list) {
+          if (tok.startsWith('acc:')) {
+            const aid = tok.slice(4);
+            accIds.add(aid);
+            const accObj = getAccount(aid);
+            if (accObj && Array.isArray(accObj.subaccounts)) {
+              for (const s of accObj.subaccounts) {
+                subKeys.add(`${aid}:${s.id}`);
+                subIds.add(s.id);
+              }
+            }
+          } else if (tok.startsWith('sub:')) {
+            const [, aid, sid] = tok.split(':');
+            if (aid && sid) {
+              subKeys.add(`${aid}:${sid}`);
+              subIds.add(sid);
+            }
+          }
+        }
+        const matchesEnd = (accId, subId) => {
+          if (accId && accIds.has(accId)) return true;
+          if (subId && accId && subKeys.has(`${accId}:${subId}`)) return true;
+          if (subId && !accId && subIds.has(subId)) return true;
+          return false;
+        };
+        const matchesTx = (tx) => {
+          if (!tx) return false;
+          if (matchesEnd(tx.accountId, tx.subaccountId)) return true;
+          if (tx.type === 'transfer' && matchesEnd(tx.toAccountId, tx.toSubaccountId)) return true;
+          return false;
+        };
+        return { active: true, accIds, subKeys, subIds, matchesEnd, matchesTx };
+      }
+
+      function sliceMatchesCategoryTokens(slice, tokens) {
+        const list = Array.isArray(tokens) ? tokens.filter(Boolean) : (tokens && tokens !== 'all' ? [tokens] : []);
+        if (list.length === 0) return true;
+        if (!slice) return false;
+        for (const tok of list) {
+          if (tok.startsWith('cat:')) {
+            if (slice.categoryId === tok.slice(4)) return true;
+          } else if (tok.startsWith('scat:')) {
+            const [, cid, scid] = tok.split(':');
+            if (slice.categoryId === cid && slice.subcategoryId === scid) return true;
+          }
+        }
+        return false;
+      }
+
+      function describeMultiFilterSelection(kind, tokens, defaultLabel) {
+        const list = Array.isArray(tokens) ? tokens.filter(Boolean) : [];
+        const resolved = [];
+        for (const tok of list) {
+          if (kind === 'accounts') {
+            if (tok.startsWith('acc:')) {
+              const acc = getAccount(tok.slice(4));
+              if (acc) resolved.push({ token: tok, label: acc.name, color: acc.color || '--primary' });
+            } else if (tok.startsWith('sub:')) {
+              const [, aid, sid] = tok.split(':');
+              const acc = getAccount(aid);
+              const sub = getSubaccount(aid, sid);
+              if (acc && sub) resolved.push({ token: tok, label: `${acc.name} › ${sub.name}`, color: acc.color || '--primary' });
+            }
+          } else if (kind === 'categories') {
+            if (tok.startsWith('cat:')) {
+              const cat = getCategory(tok.slice(4));
+              if (cat) resolved.push({ token: tok, label: cat.name, color: cat.color || '--primary' });
+            } else if (tok.startsWith('scat:')) {
+              const [, cid, scid] = tok.split(':');
+              const cat = getCategory(cid);
+              const sc = getSubcategory(cid, scid);
+              if (cat && sc) resolved.push({ token: tok, label: `${cat.name} › ${sc.name}`, color: cat.color || '--primary' });
+            }
+          }
+        }
+        if (resolved.length === 0) {
+          return { count: 0, text: defaultLabel, dots: [], items: [] };
+        }
+        if (resolved.length === 1) {
+          return { count: 1, text: resolved[0].label, dots: [resolved[0].color], items: resolved };
+        }
+        const shortText = resolved.length === 2
+          ? `${resolved[0].label}, ${resolved[1].label}`
+          : `${resolved[0].label} +${resolved.length - 1}`;
+        return {
+          count: resolved.length,
+          text: shortText,
+          dots: resolved.slice(0, 3).map(r => r.color),
+          items: resolved,
+        };
+      }
+
+      function renderMultiFilterButton(id, kind, tokens, defaultLabel, extraClass = '') {
+        const info = describeMultiFilterSelection(kind, tokens, defaultLabel);
+        return `
+          <button type="button" id="${esc(id)}" title="${esc(info.text)}"
+            class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm flex items-center justify-between gap-2 text-left cursor-pointer min-w-0 ${extraClass}">
+            <span class="flex items-center gap-1.5 min-w-0 flex-1">
+              ${info.dots.length > 0 ? `
+                <span class="inline-flex items-center gap-1 shrink-0">
+                  ${info.dots.map(c => `<span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(${c});"></span>`).join('')}
+                </span>
+              ` : ''}
+              <span class="truncate ${info.count > 0 ? 'font-medium' : ''}">${esc(info.text)}</span>
+            </span>
+            <span class="flex items-center gap-1 shrink-0">
+              ${info.count > 1 ? `<span class="px-1.5 py-0.5 rounded-full text-xs font-semibold" style="background-color: var(--primary); color: var(--primary-foreground);">${info.count}</span>` : ''}
+              <svg class="w-3.5 h-3.5 text-[var(--muted-foreground)] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+            </span>
+          </button>
+        `;
+      }
+
+      function openMultiFilterPickerModal({ kind, selected = [], title = '', onApply }) {
+        const draft = new Set(Array.isArray(selected) ? selected.filter(Boolean) : []);
+        const modalTitle = title || (kind === 'accounts' ? 'Seleziona uno o più conti' : 'Seleziona una o più categorie');
+
+        const buildItemsHtml = (query = '') => {
+          const q = query.trim().toLowerCase();
+          if (kind === 'accounts') {
+            const parts = [];
+            for (const acc of data.accounts) {
+              const subs = acc.subaccounts || [];
+              const parentMatches = !q || acc.name.toLowerCase().includes(q);
+              const matchingSubs = q ? subs.filter(s => s.name.toLowerCase().includes(q) || parentMatches) : subs;
+              if (!parentMatches && matchingSubs.length === 0) continue;
+              const accTok = `acc:${acc.id}`;
+              const accChecked = draft.has(accTok);
+              parts.push(`
+                <div class="rounded-lg border border-[var(--card-border)] overflow-hidden">
+                  <label class="flex items-center gap-2.5 px-3 py-2 cursor-pointer hover:bg-[var(--content)] text-xs sm:text-sm">
+                    <input type="checkbox" data-mfp-tok="${esc(accTok)}" data-mfp-parent="${esc(acc.id)}" ${accChecked ? 'checked' : ''} class="cursor-pointer shrink-0" />
+                    <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(${acc.color || '--primary'});"></span>
+                    <span class="font-medium truncate flex-1">${esc(acc.name)}</span>
+                    <span class="text-xs text-[var(--muted-foreground)] shrink-0">Tutto</span>
+                  </label>
+                  ${matchingSubs.length > 0 ? `
+                    <div class="border-t border-[var(--card-border)] bg-[var(--content)] divide-y divide-[var(--card-border)]">
+                      ${matchingSubs.map(sub => {
+                        const subTok = `sub:${acc.id}:${sub.id}`;
+                        const subChecked = draft.has(subTok);
+                        return `
+                          <label class="flex items-center gap-2.5 pr-3 py-1.5 cursor-pointer hover:bg-[var(--card)] text-xs" style="padding-left: 1.75rem;">
+                            <input type="checkbox" data-mfp-tok="${esc(subTok)}" data-mfp-child-of="${esc(accTok)}" ${subChecked ? 'checked' : ''} class="cursor-pointer shrink-0" />
+                            <span class="truncate flex-1">${esc(sub.name)}</span>
+                          </label>
+                        `;
+                      }).join('')}
+                    </div>
+                  ` : ''}
+                </div>
+              `);
+            }
+            return parts.length > 0 ? parts.join('') : `<div class="py-8 text-center text-xs text-[var(--muted-foreground)]">Nessun conto trovato.</div>`;
+          }
+
+          const parts = [];
+          for (const cat of data.categories) {
+            const subs = cat.subcategories || [];
+            const parentMatches = !q || cat.name.toLowerCase().includes(q);
+            const matchingSubs = q ? subs.filter(sc => sc.name.toLowerCase().includes(q) || parentMatches) : subs;
+            if (!parentMatches && matchingSubs.length === 0) continue;
+            const catTok = `cat:${cat.id}`;
+            const catChecked = draft.has(catTok);
+            parts.push(`
+              <div class="rounded-lg border border-[var(--card-border)] overflow-hidden">
+                <label class="flex items-center gap-2.5 px-3 py-2 cursor-pointer hover:bg-[var(--content)] text-xs sm:text-sm">
+                  <input type="checkbox" data-mfp-tok="${esc(catTok)}" data-mfp-parent="${esc(cat.id)}" ${catChecked ? 'checked' : ''} class="cursor-pointer shrink-0" />
+                  <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(${cat.color || '--primary'});"></span>
+                  <span class="font-medium truncate flex-1">${esc(cat.name)}</span>
+                  <span class="text-xs text-[var(--muted-foreground)] shrink-0">${cat.kind === 'income' ? 'Entrata' : 'Uscita'}</span>
+                </label>
+                ${matchingSubs.length > 0 ? `
+                  <div class="border-t border-[var(--card-border)] bg-[var(--content)] divide-y divide-[var(--card-border)]">
+                    ${matchingSubs.map(sc => {
+                      const scTok = `scat:${cat.id}:${sc.id}`;
+                      const scChecked = draft.has(scTok);
+                      return `
+                        <label class="flex items-center gap-2.5 pr-3 py-1.5 cursor-pointer hover:bg-[var(--card)] text-xs" style="padding-left: 1.75rem;">
+                          <input type="checkbox" data-mfp-tok="${esc(scTok)}" data-mfp-child-of="${esc(catTok)}" ${scChecked ? 'checked' : ''} class="cursor-pointer shrink-0" />
+                          <span class="truncate flex-1">${esc(sc.name)}</span>
+                        </label>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
+              </div>
+            `);
+          }
+          return parts.length > 0 ? parts.join('') : `<div class="py-8 text-center text-xs text-[var(--muted-foreground)]">Nessuna categoria trovata.</div>`;
+        };
+
+        const html = `
+          <div class="p-4 sm:p-5 space-y-3.5">
+            <div class="flex items-center justify-between gap-2 pb-2.5 border-b border-[var(--card-border)]">
+              <div class="min-w-0">
+                <h3 class="text-sm sm:text-base font-semibold truncate">${esc(modalTitle)}</h3>
+                <p id="mfp-count-sub" class="text-xs text-[var(--muted-foreground)] mt-0.5"></p>
+              </div>
+              <button type="button" data-close-modal class="btn-ghost p-1.5 rounded-lg cursor-pointer shrink-0" aria-label="Chiudi">
+                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <input id="mfp-search" type="search" placeholder="${kind === 'accounts' ? 'Cerca conto o sottoconto...' : 'Cerca categoria o sottocategoria...'}"
+                class="input-field flex-1 rounded-lg px-3 py-2 text-xs sm:text-sm" />
+              <button type="button" id="mfp-clear" class="btn-secondary px-3 py-2 rounded-lg text-xs font-medium cursor-pointer shrink-0">Azzera</button>
+            </div>
+
+            <div id="mfp-list" class="space-y-2" style="max-height: 52vh; overflow-y: auto;"></div>
+
+            <div class="pt-2.5 border-t border-[var(--card-border)] flex items-center justify-end gap-2">
+              <button type="button" data-close-modal class="btn-secondary px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium cursor-pointer">Annulla</button>
+              <button type="button" id="mfp-apply" class="btn-primary px-4 py-2 rounded-lg text-xs sm:text-sm font-medium cursor-pointer">Applica</button>
+            </div>
+          </div>
+        `;
+
+        openModal(html, (panel) => {
+          const listEl = panel.querySelector('#mfp-list');
+          const searchEl = panel.querySelector('#mfp-search');
+          const countEl = panel.querySelector('#mfp-count-sub');
+
+          const updateCount = () => {
+            if (!countEl) return;
+            countEl.textContent = draft.size === 0
+              ? (kind === 'accounts' ? 'Nessun filtro attivo (tutti i conti)' : 'Nessun filtro attivo (tutte le categorie)')
+              : `${draft.size} ${draft.size === 1 ? 'elemento selezionato' : 'elementi selezionati'}`;
+          };
+
+          const renderList = () => {
+            if (!listEl) return;
+            listEl.innerHTML = buildItemsHtml(searchEl?.value || '');
+            updateCount();
+            listEl.querySelectorAll('input[data-mfp-tok]').forEach(cb => {
+              cb.addEventListener('change', () => {
+                const tok = cb.getAttribute('data-mfp-tok');
+                const parentOfChild = cb.getAttribute('data-mfp-child-of');
+                const parentId = cb.getAttribute('data-mfp-parent');
+                if (cb.checked) {
+                  draft.add(tok);
+                  if (parentId) {
+                    const childPrefix = kind === 'accounts' ? `sub:${parentId}:` : `scat:${parentId}:`;
+                    for (const existing of Array.from(draft)) {
+                      if (existing.startsWith(childPrefix)) draft.delete(existing);
+                    }
+                    renderList();
+                    return;
+                  }
+                  if (parentOfChild && draft.has(parentOfChild)) {
+                    draft.delete(parentOfChild);
+                    renderList();
+                    return;
+                  }
+                } else {
+                  draft.delete(tok);
+                }
+                updateCount();
+              });
+            });
+          };
+
+          renderList();
+          searchEl?.addEventListener('input', renderList);
+          panel.querySelector('#mfp-clear')?.addEventListener('click', () => {
+            draft.clear();
+            renderList();
+          });
+          panel.querySelectorAll('[data-close-modal]').forEach(b => b.addEventListener('click', closeModal));
+          panel.querySelector('#mfp-apply')?.addEventListener('click', () => {
+            closeModal();
+            if (typeof onApply === 'function') onApply(Array.from(draft));
+          });
+        });
+      }
+
+      function computeNetWorthSeries(range = 'all', maxDateISO = null, customBounds = null, { accountFilters = [], categoryFilters = [] } = {}) {
         const DAY_MS = 86400000;
         const parseUTC = (iso) => {
           const [y, m, d] = String(iso || '').split('-').map(Number);
@@ -5321,22 +5631,31 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         const hasCustom = Boolean(customBounds && customBounds.startISO && customBounds.endISO);
         const effectiveMaxDate = hasCustom ? customBounds.endISO : maxDateISO;
+        const accMatcher = buildAccountFilterMatcher(accountFilters);
+        const hasCatFilter = Array.isArray(categoryFilters) && categoryFilters.length > 0;
 
-        const accIds = new Set();
-        const subIds = new Set();
+        const allAccIds = new Set();
+        const allSubIds = new Set();
         let initialNetWorth = 0;
         for (const acc of data.accounts) {
-          accIds.add(acc.id);
-          initialNetWorth += Number(acc.initialBalance) || 0;
+          allAccIds.add(acc.id);
+          if (!hasCatFilter && (!accMatcher.active || accMatcher.accIds.has(acc.id))) {
+            initialNetWorth += Number(acc.initialBalance) || 0;
+          }
           for (const sub of acc.subaccounts || []) {
-            subIds.add(sub.id);
-            initialNetWorth += Number(sub.initialBalance) || 0;
+            allSubIds.add(sub.id);
+            if (!hasCatFilter && (!accMatcher.active || accMatcher.matchesEnd(acc.id, sub.id))) {
+              initialNetWorth += Number(sub.initialBalance) || 0;
+            }
           }
         }
 
         const effectiveDelta = (accId, subId, delta) => {
-          if (subId && subIds.has(subId)) return delta;
-          if (accId && accIds.has(accId)) return delta;
+          if (accMatcher.active) {
+            return accMatcher.matchesEnd(accId, subId) ? delta : 0;
+          }
+          if (subId && allSubIds.has(subId)) return delta;
+          if (accId && allAccIds.has(accId)) return delta;
           return 0;
         };
 
@@ -5346,15 +5665,26 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           if (isPendingTx(tx)) continue;
           const iso = typeof tx.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(tx.date) ? tx.date : '';
           if (effectiveMaxDate && iso && iso > effectiveMaxDate) continue;
-          const amt = Number(tx.amount) || 0;
+
           let netDelta = 0;
-          if (tx.type === 'income') {
-            netDelta = effectiveDelta(tx.accountId, tx.subaccountId, amt);
-          } else if (tx.type === 'expense') {
-            netDelta = effectiveDelta(tx.accountId, tx.subaccountId, -amt);
-          } else if (tx.type === 'transfer') {
-            netDelta = effectiveDelta(tx.accountId, tx.subaccountId, -amt)
-              + effectiveDelta(tx.toAccountId, tx.toSubaccountId, amt);
+          if (hasCatFilter) {
+            if (tx.type === 'transfer') continue;
+            if (accMatcher.active && !accMatcher.matchesEnd(tx.accountId, tx.subaccountId)) continue;
+            const slices = getTransactionCategorySlices(tx).filter(s => sliceMatchesCategoryTokens(s, categoryFilters));
+            if (slices.length === 0) continue;
+            const matchedAmt = slices.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
+            if (tx.type === 'income') netDelta = matchedAmt;
+            else if (tx.type === 'expense') netDelta = -matchedAmt;
+          } else {
+            const amt = Number(tx.amount) || 0;
+            if (tx.type === 'income') {
+              netDelta = effectiveDelta(tx.accountId, tx.subaccountId, amt);
+            } else if (tx.type === 'expense') {
+              netDelta = effectiveDelta(tx.accountId, tx.subaccountId, -amt);
+            } else if (tx.type === 'transfer') {
+              netDelta = effectiveDelta(tx.accountId, tx.subaccountId, -amt)
+                + effectiveDelta(tx.toAccountId, tx.toSubaccountId, amt);
+            }
           }
           if (netDelta === 0) continue;
           if (!iso) {
@@ -5420,8 +5750,13 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           sampleDates.push(endISO);
         }
 
-        let running = initialNetWorth + undatedDelta;
+        let running = hasCatFilter ? 0 : (initialNetWorth + undatedDelta);
         let idx = 0;
+        if (hasCatFilter && filterStartISO) {
+          while (idx < sortedDates.length && sortedDates[idx] < filterStartISO) {
+            idx++;
+          }
+        }
         const points = sampleDates.map(d => {
           while (idx < sortedDates.length && sortedDates[idx] <= d) {
             running += dailyDeltas.get(sortedDates[idx]);
@@ -11122,6 +11457,20 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               </div>
             ` : ''}
 
+            <div class="pt-3 flex flex-wrap items-center gap-2 text-xs">
+              <div class="flex-1 min-w-0" style="min-width: 155px; max-width: 280px;">
+                ${renderMultiFilterButton('ov-chart-accounts', 'accounts', ui.ovAccountFilters, 'Tutti i conti', 'w-full py-1.5')}
+              </div>
+              <div class="flex-1 min-w-0" style="min-width: 155px; max-width: 280px;">
+                ${renderMultiFilterButton('ov-chart-categories', 'categories', ui.ovCategoryFilters, 'Tutte le categorie', 'w-full py-1.5')}
+              </div>
+              ${(ui.ovAccountFilters.length > 0 || ui.ovCategoryFilters.length > 0) ? `
+                <button type="button" id="ov-chart-clear-filters" class="text-[var(--link)] hover:underline cursor-pointer px-1.5 py-1 shrink-0">
+                  Azzera filtri grafici
+                </button>
+              ` : ''}
+            </div>
+
             <div class="pt-4">
               <div class="flex items-stretch gap-2">
                 <!-- Y-Axis Labels -->
@@ -11236,6 +11585,36 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           ui.compareMonth = e.target.value;
           render();
         });
+        container.querySelector('#ov-chart-accounts')?.addEventListener('click', () => {
+          openMultiFilterPickerModal({
+            kind: 'accounts',
+            selected: ui.ovAccountFilters,
+            title: 'Filtra grafici e confronti per conto',
+            onApply: (next) => {
+              ui.ovAccountFilters = next;
+              ui.expandedOverviewCat = null;
+              render();
+            },
+          });
+        });
+        container.querySelector('#ov-chart-categories')?.addEventListener('click', () => {
+          openMultiFilterPickerModal({
+            kind: 'categories',
+            selected: ui.ovCategoryFilters,
+            title: 'Filtra grafici e confronti per categoria',
+            onApply: (next) => {
+              ui.ovCategoryFilters = next;
+              ui.expandedOverviewCat = null;
+              render();
+            },
+          });
+        });
+        container.querySelector('#ov-chart-clear-filters')?.addEventListener('click', () => {
+          ui.ovAccountFilters = [];
+          ui.ovCategoryFilters = [];
+          ui.expandedOverviewCat = null;
+          render();
+        });
 
         const plotEl = container.querySelector('#nw-plot-area');
         const dotEl = container.querySelector('#nw-active-dot');
@@ -11345,14 +11724,18 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const budgetReport = computeBudgetReport(ui.selectedMonth);
         const pendingTxs = getPendingTransactions();
 
+        const ovChartFilters = {
+          accountFilters: ui.ovAccountFilters || [],
+          categoryFilters: ui.ovCategoryFilters || [],
+        };
         let netWorthSeries;
         let chartPeriodLabel = '';
         if (ui.netWorthRange === 'ym') {
           const ymBounds = getYearMonthBounds(ui.nwYear || selYearStr, ui.nwMonth || 'all');
-          netWorthSeries = computeNetWorthSeries('ym', null, ymBounds);
+          netWorthSeries = computeNetWorthSeries('ym', null, ymBounds, ovChartFilters);
           chartPeriodLabel = ymBounds.label;
         } else {
-          netWorthSeries = computeNetWorthSeries(ui.netWorthRange, periodEndISO);
+          netWorthSeries = computeNetWorthSeries(ui.netWorthRange, periodEndISO, null, ovChartFilters);
           if (ui.netWorthRange === 'all') {
             chartPeriodLabel = ui.overviewAllTime ? 'Tutto' : `Fino al ${fmtDate(netWorthSeries.endISO)}`;
           } else {
@@ -11365,7 +11748,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         let compareLabel = '';
         if (ui.compareEnabled) {
           compareBounds = getYearMonthBounds(ui.compareYear || selYearStr, ui.compareMonth || 'all');
-          compareSeries = computeNetWorthSeries('ym', null, compareBounds);
+          compareSeries = computeNetWorthSeries('ym', null, compareBounds, ovChartFilters);
           compareLabel = compareBounds.label;
         }
 
@@ -11399,11 +11782,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         }
         const periodNet = totalIncome - totalExpense;
 
+        const ovAccMatcher = buildAccountFilterMatcher(ui.ovAccountFilters);
+        const ovCatTokens = ui.ovCategoryFilters || [];
+
         const filterPostedByBounds = (startISO, endISO) => data.transactions.filter(tx => {
           if (isPendingTx(tx)) return false;
           const d = tx.date || '';
           if (startISO && (!d || d < startISO)) return false;
           if (endISO && (!d || d > endISO)) return false;
+          if (ovAccMatcher.active && !ovAccMatcher.matchesTx(tx)) return false;
           return true;
         });
 
@@ -11412,10 +11799,11 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const map = new Map();
           for (const tx of txList) {
             if (tx.type !== 'expense') continue;
-            expTotal += Number(tx.amount) || 0;
             const seenCats = new Set();
             for (const slice of getTransactionCategorySlices(tx)) {
+              if (ovCatTokens.length > 0 && !sliceMatchesCategoryTokens(slice, ovCatTokens)) continue;
               const sAmt = Number(slice.amount) || 0;
+              expTotal += sAmt;
               const cid = slice.categoryId || '__none__';
               if (!map.has(cid)) {
                 const c = getCategory(cid);
@@ -12282,25 +12670,13 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       }
 
       function getTransferDirectionForFilter(tx, accountFilter) {
-        if (!tx || tx.type !== 'transfer' || !accountFilter || accountFilter === 'all') return null;
-        if (accountFilter.startsWith('acc:')) {
-          const aid = accountFilter.slice(4);
-          const accObj = getAccount(aid);
-          const subIds = accObj && Array.isArray(accObj.subaccounts) ? new Set(accObj.subaccounts.map(s => s.id)) : null;
-          const isFrom = tx.accountId === aid || Boolean(subIds && tx.subaccountId && subIds.has(tx.subaccountId));
-          const isTo = tx.toAccountId === aid || Boolean(subIds && tx.toSubaccountId && subIds.has(tx.toSubaccountId));
-          if (isFrom && !isTo) return 'out';
-          if (isTo && !isFrom) return 'in';
-          return null;
-        }
-        if (accountFilter.startsWith('sub:')) {
-          const [, aid, sid] = accountFilter.split(':');
-          const isFrom = tx.accountId === aid && tx.subaccountId === sid;
-          const isTo = tx.toAccountId === aid && tx.toSubaccountId === sid;
-          if (isFrom && !isTo) return 'out';
-          if (isTo && !isFrom) return 'in';
-          return null;
-        }
+        if (!tx || tx.type !== 'transfer') return null;
+        const matcher = buildAccountFilterMatcher(accountFilter);
+        if (!matcher.active) return null;
+        const isFrom = matcher.matchesEnd(tx.accountId, tx.subaccountId);
+        const isTo = matcher.matchesEnd(tx.toAccountId, tx.toSubaccountId);
+        if (isFrom && !isTo) return 'out';
+        if (isTo && !isFrom) return 'in';
         return null;
       }
 
@@ -12387,15 +12763,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const amtEqVal = ui.txAmountMode === 'eq' ? parseFilterAmount(ui.txAmountMin) : NaN;
           const amtMinVal = ui.txAmountMode === 'between' ? parseFilterAmount(ui.txAmountMin) : NaN;
           const amtMaxVal = ui.txAmountMode === 'between' ? parseFilterAmount(ui.txAmountMax) : NaN;
-          let accFilterSubIds = null;
-          let accFilterAid = '';
-          if (ui.txAccountFilter.startsWith('acc:')) {
-            accFilterAid = ui.txAccountFilter.slice(4);
-            const accObj = getAccount(accFilterAid);
-            if (accObj && Array.isArray(accObj.subaccounts)) {
-              accFilterSubIds = new Set(accObj.subaccounts.map(s => s.id));
-            }
-          }
+          const accMatcher = buildAccountFilterMatcher(ui.txAccountFilters);
+          const catTokens = ui.txCategoryFilters || [];
 
           const filtered = data.transactions
             .filter(tx => {
@@ -12405,33 +12774,12 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               if (ui.txYear !== 'all' && !(tx.date || '').startsWith(`${ui.txYear}-`)) return false;
               if (ui.txMonthNum !== 'all' && (tx.date || '').slice(5, 7) !== ui.txMonthNum) return false;
 
-              if (ui.txAccountFilter !== 'all') {
-                if (ui.txAccountFilter.startsWith('acc:')) {
-                  const match = tx.accountId === accFilterAid ||
-                                (accFilterSubIds && tx.subaccountId && accFilterSubIds.has(tx.subaccountId)) ||
-                                (tx.type === 'transfer' && (
-                                  tx.toAccountId === accFilterAid ||
-                                  (accFilterSubIds && tx.toSubaccountId && accFilterSubIds.has(tx.toSubaccountId))
-                                ));
-                  if (!match) return false;
-                } else if (ui.txAccountFilter.startsWith('sub:')) {
-                  const [, aid, sid] = ui.txAccountFilter.split(':');
-                  const match = (tx.accountId === aid && tx.subaccountId === sid) ||
-                                (tx.type === 'transfer' && tx.toAccountId === aid && tx.toSubaccountId === sid);
-                  if (!match) return false;
-                }
-              }
+              if (accMatcher.active && !accMatcher.matchesTx(tx)) return false;
 
-              if (ui.txCategoryFilter !== 'all') {
+              if (catTokens.length > 0) {
                 if (tx.type === 'transfer') return false;
                 const slices = getTransactionCategorySlices(tx);
-                if (ui.txCategoryFilter.startsWith('cat:')) {
-                  const cid = ui.txCategoryFilter.slice(4);
-                  if (!slices.some(s => s.categoryId === cid)) return false;
-                } else if (ui.txCategoryFilter.startsWith('scat:')) {
-                  const [, cid, scid] = ui.txCategoryFilter.split(':');
-                  if (!slices.some(s => s.categoryId === cid && s.subcategoryId === scid)) return false;
-                }
+                if (!slices.some(s => sliceMatchesCategoryTokens(s, catTokens))) return false;
               }
 
               if (ui.txAmountMode === 'eq' && Number.isFinite(amtEqVal)) {
@@ -12493,7 +12841,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           let sumOut = 0;
           for (const tx of filtered) {
             if (tx.type === 'transfer') {
-              const dir = getTransferDirectionForFilter(tx, ui.txAccountFilter);
+              const dir = getTransferDirectionForFilter(tx, ui.txAccountFilters);
               const amt = Number(tx.amount) || 0;
               if (dir === 'in') sumIn += amt;
               else if (dir === 'out') sumOut += amt;
@@ -12501,15 +12849,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             }
             if (tx.type !== 'income' && tx.type !== 'expense') continue;
             let txAmt = Number(tx.amount) || 0;
-            if (ui.txCategoryFilter !== 'all' && isSplitTx(tx)) {
+            if (catTokens.length > 0 && isSplitTx(tx)) {
               const slices = getTransactionCategorySlices(tx);
-              if (ui.txCategoryFilter.startsWith('cat:')) {
-                const cid = ui.txCategoryFilter.slice(4);
-                txAmt = slices.filter(s => s.categoryId === cid).reduce((a, s) => a + s.amount, 0);
-              } else if (ui.txCategoryFilter.startsWith('scat:')) {
-                const [, cid, scid] = ui.txCategoryFilter.split(':');
-                txAmt = slices.filter(s => s.categoryId === cid && s.subcategoryId === scid).reduce((a, s) => a + s.amount, 0);
-              }
+              txAmt = slices.filter(s => sliceMatchesCategoryTokens(s, catTokens)).reduce((a, s) => a + s.amount, 0);
             }
             if (tx.type === 'income') sumIn += txAmt;
             if (tx.type === 'expense') sumOut += txAmt;
@@ -12521,39 +12863,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           ui.txYear !== 'all',
           ui.txMonthNum !== 'all',
           ui.txType !== 'all',
-          ui.txAccountFilter !== 'all',
-          ui.txCategoryFilter !== 'all',
+          ui.txAccountFilters.length > 0,
+          ui.txCategoryFilters.length > 0,
           ui.txAmountMode !== 'all',
         ].filter(Boolean).length;
-
-        const accountFilterOptions = () => {
-          const parts = [`<option value="all" ${ui.txAccountFilter === 'all' ? 'selected' : ''}>Tutti i conti</option>`];
-          for (const acc of data.accounts) {
-            parts.push(`<optgroup label="${esc(acc.name)}">`);
-            parts.push(`<option value="acc:${esc(acc.id)}" ${ui.txAccountFilter === `acc:${acc.id}` ? 'selected' : ''}>Tutto: ${esc(acc.name)}</option>`);
-            for (const sub of acc.subaccounts || []) {
-              const val = `sub:${acc.id}:${sub.id}`;
-              parts.push(`<option value="${esc(val)}" ${ui.txAccountFilter === val ? 'selected' : ''}>↳ ${esc(sub.name)}</option>`);
-            }
-            parts.push(`</optgroup>`);
-          }
-          return parts.join('');
-        };
-
-        const categoryFilterOptions = () => {
-          const parts = [`<option value="all" ${ui.txCategoryFilter === 'all' ? 'selected' : ''}>Tutte le categorie</option>`];
-          for (const cat of data.categories) {
-            const label = `${cat.name} (${cat.kind === 'income' ? 'Entrata' : 'Uscita'})`;
-            parts.push(`<optgroup label="${esc(label)}">`);
-            parts.push(`<option value="cat:${esc(cat.id)}" ${ui.txCategoryFilter === `cat:${cat.id}` ? 'selected' : ''}>Tutto: ${esc(cat.name)}</option>`);
-            for (const sc of cat.subcategories || []) {
-              const val = `scat:${cat.id}:${sc.id}`;
-              parts.push(`<option value="${esc(val)}" ${ui.txCategoryFilter === val ? 'selected' : ''}>↳ ${esc(sc.name)}</option>`);
-            }
-            parts.push(`</optgroup>`);
-          }
-          return parts.join('');
-        };
 
         container.innerHTML = `
           <div class="space-y-4 fade-in">
@@ -12611,8 +12924,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                   <option value="income" ${ui.txType === 'income' ? 'selected' : ''}>Solo Entrate</option>
                   <option value="transfer" ${ui.txType === 'transfer' ? 'selected' : ''}>Solo Giroconti</option>
                 </select>
-                <select id="f-account" class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm">${accountFilterOptions()}</select>
-                <select id="f-category" class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm">${categoryFilterOptions()}</select>
+                ${renderMultiFilterButton('f-account', 'accounts', ui.txAccountFilters, 'Tutti i conti', 'w-full')}
+                ${renderMultiFilterButton('f-category', 'categories', ui.txCategoryFilters, 'Tutte le categorie', 'w-full')}
                 <select id="f-amt-mode" aria-label="Filtro importo" class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm">
                   <option value="all" ${ui.txAmountMode === 'all' ? 'selected' : ''}>Tutti gli importi</option>
                   <option value="eq" ${ui.txAmountMode === 'eq' ? 'selected' : ''}>Importo uguale a (=)</option>
@@ -12707,7 +13020,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                         const pending = isPendingTx(tx);
                         const split = isSplitTx(tx);
                         const cat = !isTransfer ? getCategory(tx.categoryId) : null;
-                        const transferDir = isTransfer ? getTransferDirectionForFilter(tx, ui.txAccountFilter) : null;
+                        const transferDir = isTransfer ? getTransferDirectionForFilter(tx, ui.txAccountFilters) : null;
                         const amtColor = hideNums
                           ? 'var(--foreground)'
                           : isTransfer
@@ -12779,7 +13092,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 </div>
 
                 <div class="md:hidden divide-y divide-[var(--card-border)] px-3.5">
-                  ${filtered.map(tx => renderTransactionRowCompact(tx, { accountFilter: ui.txAccountFilter })).join('')}
+                  ${filtered.map(tx => renderTransactionRowCompact(tx, { accountFilter: ui.txAccountFilters })).join('')}
                 </div>
               `}
             </div>
@@ -12851,8 +13164,28 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           render();
         });
         container.querySelector('#f-type')?.addEventListener('change', (e) => { ui.txType = e.target.value; render(); });
-        container.querySelector('#f-account')?.addEventListener('change', (e) => { ui.txAccountFilter = e.target.value; render(); });
-        container.querySelector('#f-category')?.addEventListener('change', (e) => { ui.txCategoryFilter = e.target.value; render(); });
+        container.querySelector('#f-account')?.addEventListener('click', () => {
+          openMultiFilterPickerModal({
+            kind: 'accounts',
+            selected: ui.txAccountFilters,
+            title: 'Filtra movimenti per conto',
+            onApply: (next) => {
+              ui.txAccountFilters = next;
+              render();
+            },
+          });
+        });
+        container.querySelector('#f-category')?.addEventListener('click', () => {
+          openMultiFilterPickerModal({
+            kind: 'categories',
+            selected: ui.txCategoryFilters,
+            title: 'Filtra movimenti per categoria',
+            onApply: (next) => {
+              ui.txCategoryFilters = next;
+              render();
+            },
+          });
+        });
         container.querySelector('#f-amt-mode')?.addEventListener('change', (e) => {
           ui.txAmountMode = e.target.value;
           if (ui.txAmountMode === 'all') {
