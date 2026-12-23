@@ -1800,8 +1800,8 @@ notify pgrst, 'reload schema';`;
         supported: false,
         apkVersionCode: 56,
         apkVersionName: '1.23.0',
-        activeVersionCode: 67,
-        activeVersionName: '1.26.0',
+        activeVersionCode: 68,
+        activeVersionName: '1.26.1',
         isOtaActive: false,
         autoUpdate: true,
         status: 'idle',
@@ -5109,17 +5109,17 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         exportFromDate: '',
         exportToDate: '',
         netWorthRange: 'all', // '1m' | '3m' | '6m' | '1y' | 'all' | 'ym'
-        nwYear: currentMonthKey().slice(0, 4),
-        nwMonth: currentMonthKey().slice(5, 7), // 'all' | '01'..'12'
+        nwYears: [currentMonthKey().slice(0, 4)], // array of 'YYYY' (empty = all years)
+        nwMonths: [currentMonthKey().slice(5, 7)], // array of '01'..'12' (empty = all months)
         compareEnabled: false,
-        compareYear: (() => {
+        compareYears: [(() => {
           const [y, m] = currentMonthKey().split('-').map(Number);
           return String(m === 1 ? y - 1 : y);
-        })(),
-        compareMonth: (() => {
+        })()],
+        compareMonths: [(() => {
           const [, m] = currentMonthKey().split('-').map(Number);
           return String(m === 1 ? 12 : m - 1).padStart(2, '0');
-        })(), // 'all' | '01'..'12'
+        })()],
         ovAccountFilters: [], // array of 'acc:<id>' | 'sub:<accId>:<subId>'
         ovCategoryFilters: [], // array of 'cat:<id>' | 'scat:<catId>:<scid>'
         expandedOverviewCat: null,
@@ -5147,29 +5147,47 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const s = String(val || 'all').trim();
           this.txCategoryFilters = (!s || s === 'all') ? [] : [s];
         },
-        txYear: 'all',
-        txMonthNum: 'all',
+        txYears: [], // array of 'YYYY' (empty = all years)
+        txMonths: [], // array of '01'..'12' (empty = all months)
+        get txYear() {
+          if (!Array.isArray(this.txYears) || this.txYears.length === 0) return 'all';
+          return this.txYears[0];
+        },
+        set txYear(val) {
+          const s = String(val || 'all').trim();
+          this.txYears = (!s || s === 'all') ? [] : [s];
+        },
+        get txMonthNum() {
+          if (!Array.isArray(this.txMonths) || this.txMonths.length === 0) return 'all';
+          return this.txMonths[0];
+        },
+        set txMonthNum(val) {
+          const s = String(val || 'all').trim();
+          this.txMonths = (!s || s === 'all') ? [] : [s];
+        },
         txSort: 'date_desc', // 'date_desc' | 'date_asc' | 'amount_asc' | 'amount_desc' | 'desc_asc' | 'desc_desc'
         txAmountMode: 'all', // 'all' | 'eq' | 'between'
         txAmountMin: '',
         txAmountMax: '',
         get txMonth() {
-          if (this.txYear === 'all' && this.txMonthNum === 'all') return 'all';
-          if (this.txYear !== 'all' && this.txMonthNum !== 'all') return `${this.txYear}-${this.txMonthNum}`;
-          if (this.txYear !== 'all') return this.txYear;
-          return `*-${this.txMonthNum}`;
+          const yEmpty = !Array.isArray(this.txYears) || this.txYears.length === 0;
+          const mEmpty = !Array.isArray(this.txMonths) || this.txMonths.length === 0;
+          if (yEmpty && mEmpty) return 'all';
+          const yPart = yEmpty ? '*' : this.txYears.join('_');
+          if (!mEmpty) return `${yPart}-${this.txMonths.join('_')}`;
+          return yPart;
         },
         set txMonth(val) {
           const s = String(val || 'all').trim();
           if (!s || s === 'all') {
-            this.txYear = 'all';
-            this.txMonthNum = 'all';
+            this.txYears = [];
+            this.txMonths = [];
           } else if (/^\d{4}-\d{2}$/.test(s)) {
-            this.txYear = s.slice(0, 4);
-            this.txMonthNum = s.slice(5, 7);
+            this.txYears = [s.slice(0, 4)];
+            this.txMonths = [s.slice(5, 7)];
           } else if (/^\d{4}$/.test(s)) {
-            this.txYear = s;
-            this.txMonthNum = 'all';
+            this.txYears = [s];
+            this.txMonths = [];
           }
         },
         mobileFiltersOpen: false,
@@ -5389,9 +5407,103 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return false;
       }
 
+      function buildDateMultiFilter(yearsArr, monthsArr, availableYears = []) {
+        const cleanYears = Array.from(new Set((Array.isArray(yearsArr) ? yearsArr : []).map(String).filter(Boolean))).sort();
+        const cleanMonths = Array.from(new Set((Array.isArray(monthsArr) ? monthsArr : []).map(m => String(m).padStart(2, '0')).filter(m => /^(0[1-9]|1[0-2])$/.test(m)))).sort();
+        const yearsSet = new Set(cleanYears);
+        const monthsSet = new Set(cleanMonths);
+        const active = yearsSet.size > 0 || monthsSet.size > 0;
+
+        const matchesDate = (iso) => {
+          if (!active) return true;
+          if (!iso || iso.length < 7) return false;
+          if (yearsSet.size > 0 && !yearsSet.has(iso.slice(0, 4))) return false;
+          if (monthsSet.size > 0 && !monthsSet.has(iso.slice(5, 7))) return false;
+          return true;
+        };
+
+        const yLabel = cleanYears.length === 0
+          ? ''
+          : cleanYears.length <= 2
+            ? cleanYears.join(', ')
+            : `${cleanYears[0]}–${cleanYears[cleanYears.length - 1]} (${cleanYears.length})`;
+        const mNames = cleanMonths.map(m => MONTHS_IT[parseInt(m, 10) - 1] || m);
+        const mShort = cleanMonths.map(m => (MONTHS_IT[parseInt(m, 10) - 1] || m).slice(0, 3));
+        const mLabel = cleanMonths.length === 0
+          ? ''
+          : cleanMonths.length === 1
+            ? mNames[0]
+            : cleanMonths.length <= 3
+              ? mShort.join(', ')
+              : `${mShort[0]}, ${mShort[1]} +${cleanMonths.length - 2}`;
+
+        let label = 'Tutti i periodi';
+        if (yLabel && mLabel) label = `${mLabel} ${yLabel}`;
+        else if (yLabel) label = cleanYears.length === 1 ? `Anno ${yLabel}` : `Anni ${yLabel}`;
+        else if (mLabel) label = `${mLabel} (tutti gli anni)`;
+
+        const effYears = cleanYears.length > 0
+          ? cleanYears
+          : Array.from(new Set(availableYears.length > 0 ? availableYears : [currentMonthKey().slice(0, 4)])).sort();
+        const effMonths = cleanMonths.length > 0
+          ? cleanMonths
+          : ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'];
+
+        const ymPairs = [];
+        for (const y of effYears) {
+          for (const m of effMonths) {
+            ymPairs.push(`${y}-${m}`);
+          }
+        }
+        ymPairs.sort();
+
+        const startISO = ymPairs.length > 0 ? `${ymPairs[0]}-01` : `${currentMonthKey()}-01`;
+        const endISO = ymPairs.length > 0 ? endOfMonthISO(ymPairs[ymPairs.length - 1]) : endOfMonthISO(currentMonthKey());
+
+        return {
+          years: cleanYears,
+          months: cleanMonths,
+          yearsSet,
+          monthsSet,
+          active,
+          matchesDate,
+          label,
+          ymPairs,
+          bounds: {
+            startISO,
+            endISO,
+            ymPairs,
+            matchesDate,
+          },
+        };
+      }
+
       function describeMultiFilterSelection(kind, tokens, defaultLabel) {
         const list = Array.isArray(tokens) ? tokens.filter(Boolean) : [];
         const resolved = [];
+        if (kind === 'years') {
+          const sorted = Array.from(new Set(list.map(String))).sort();
+          for (const y of sorted) resolved.push({ token: y, label: y, color: null });
+          if (resolved.length === 0) return { count: 0, text: defaultLabel, dots: [], items: [] };
+          if (resolved.length === 1) return { count: 1, text: resolved[0].label, dots: [], items: resolved };
+          const shortText = resolved.length === 2
+            ? `${resolved[0].label}, ${resolved[1].label}`
+            : `${resolved[0].label} +${resolved.length - 1}`;
+          return { count: resolved.length, text: shortText, dots: [], items: resolved };
+        }
+        if (kind === 'months') {
+          const sorted = Array.from(new Set(list.map(m => String(m).padStart(2, '0')).filter(m => /^(0[1-9]|1[0-2])$/.test(m)))).sort();
+          for (const m of sorted) {
+            const name = MONTHS_IT[parseInt(m, 10) - 1] || m;
+            resolved.push({ token: m, label: name, shortLabel: name.slice(0, 3), color: null });
+          }
+          if (resolved.length === 0) return { count: 0, text: defaultLabel, dots: [], items: [] };
+          if (resolved.length === 1) return { count: 1, text: resolved[0].label, dots: [], items: resolved };
+          const shortText = resolved.length <= 3
+            ? resolved.map(r => r.shortLabel).join(', ')
+            : `${resolved[0].shortLabel}, ${resolved[1].shortLabel} +${resolved.length - 2}`;
+          return { count: resolved.length, text: shortText, dots: [], items: resolved };
+        }
         for (const tok of list) {
           if (kind === 'accounts') {
             if (tok.startsWith('acc:')) {
@@ -5453,12 +5565,51 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         `;
       }
 
-      function openMultiFilterPickerModal({ kind, selected = [], title = '', onApply }) {
-        const draft = new Set(Array.isArray(selected) ? selected.filter(Boolean) : []);
-        const modalTitle = title || (kind === 'accounts' ? 'Seleziona uno o più conti' : 'Seleziona una o più categorie');
+      function openMultiFilterPickerModal({ kind, selected = [], options = [], title = '', onApply }) {
+        const draft = new Set(Array.isArray(selected) ? selected.map(String).filter(Boolean) : []);
+        const defaultTitle = kind === 'accounts'
+          ? 'Seleziona uno o più conti'
+          : kind === 'categories'
+            ? 'Seleziona una o più categorie'
+            : kind === 'years'
+              ? 'Seleziona uno o più anni'
+              : 'Seleziona uno o più mesi';
+        const modalTitle = title || defaultTitle;
+        const showSearch = kind === 'accounts' || kind === 'categories';
 
         const buildItemsHtml = (query = '') => {
           const q = query.trim().toLowerCase();
+          if (kind === 'years') {
+            const yrs = Array.from(new Set([...(options || []), ...draft])).map(String).filter(Boolean).sort((a, b) => b.localeCompare(a));
+            if (yrs.length === 0) return `<div class="py-8 text-center text-xs text-[var(--muted-foreground)]">Nessun anno disponibile.</div>`;
+            return `
+              <div class="grid grid-cols-2 gap-2">
+                ${yrs.map(y => `
+                  <label class="flex items-center gap-2.5 px-3 py-2.5 rounded-lg border border-[var(--card-border)] cursor-pointer hover:bg-[var(--content)] text-xs sm:text-sm">
+                    <input type="checkbox" data-mfp-tok="${esc(y)}" ${draft.has(y) ? 'checked' : ''} class="cursor-pointer shrink-0" />
+                    <span class="font-medium tabular-nums">${esc(y)}</span>
+                  </label>
+                `).join('')}
+              </div>
+            `;
+          }
+
+          if (kind === 'months') {
+            return `
+              <div class="grid grid-cols-2 gap-2">
+                ${MONTHS_IT.map((mName, idx) => {
+                  const val = String(idx + 1).padStart(2, '0');
+                  return `
+                    <label class="flex items-center gap-2.5 px-3 py-2 rounded-lg border border-[var(--card-border)] cursor-pointer hover:bg-[var(--content)] text-xs sm:text-sm">
+                      <input type="checkbox" data-mfp-tok="${val}" ${draft.has(val) ? 'checked' : ''} class="cursor-pointer shrink-0" />
+                      <span class="font-medium truncate">${esc(mName)}</span>
+                    </label>
+                  `;
+                }).join('')}
+              </div>
+            `;
+          }
+
           if (kind === 'accounts') {
             const parts = [];
             for (const acc of data.accounts) {
@@ -5545,8 +5696,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             </div>
 
             <div class="flex items-center gap-2">
-              <input id="mfp-search" type="search" placeholder="${kind === 'accounts' ? 'Cerca conto o sottoconto...' : 'Cerca categoria o sottocategoria...'}"
-                class="input-field flex-1 rounded-lg px-3 py-2 text-xs sm:text-sm" />
+              ${showSearch ? `
+                <input id="mfp-search" type="search" placeholder="${kind === 'accounts' ? 'Cerca conto o sottoconto...' : 'Cerca categoria o sottocategoria...'}"
+                  class="input-field flex-1 rounded-lg px-3 py-2 text-xs sm:text-sm" />
+              ` : `<div class="flex-1 text-xs text-[var(--muted-foreground)]">Spunta uno o più valori, oppure azzera per includerli tutti.</div>`}
               <button type="button" id="mfp-clear" class="btn-secondary px-3 py-2 rounded-lg text-xs font-medium cursor-pointer shrink-0">Azzera</button>
             </div>
 
@@ -5564,10 +5717,18 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const searchEl = panel.querySelector('#mfp-search');
           const countEl = panel.querySelector('#mfp-count-sub');
 
+          const emptyLabel = kind === 'accounts'
+            ? 'Nessun filtro attivo (tutti i conti)'
+            : kind === 'categories'
+              ? 'Nessun filtro attivo (tutte le categorie)'
+              : kind === 'years'
+                ? 'Nessun filtro attivo (tutti gli anni)'
+                : 'Nessun filtro attivo (tutti i mesi)';
+
           const updateCount = () => {
             if (!countEl) return;
             countEl.textContent = draft.size === 0
-              ? (kind === 'accounts' ? 'Nessun filtro attivo (tutti i conti)' : 'Nessun filtro attivo (tutte le categorie)')
+              ? emptyLabel
               : `${draft.size} ${draft.size === 1 ? 'elemento selezionato' : 'elementi selezionati'}`;
           };
 
@@ -5736,6 +5897,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           filterStartISO = null;
         }
 
+        const customDateMatcher = hasCustom && typeof customBounds.matchesDate === 'function' ? customBounds.matchesDate : null;
         const spanDays = Math.max(1, Math.round((endMs - startMs) / DAY_MS));
         let stepDays = 1;
         if (spanDays > 400) stepDays = Math.ceil(spanDays / 65);
@@ -5744,11 +5906,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         const sampleDates = [];
         for (let ms = startMs; ms < endMs; ms += stepDays * DAY_MS) {
-          sampleDates.push(toISO(ms));
+          const isoD = toISO(ms);
+          if (!customDateMatcher || customDateMatcher(isoD)) {
+            sampleDates.push(isoD);
+          }
         }
-        if (sampleDates.length === 0 || sampleDates[sampleDates.length - 1] !== endISO) {
+        if ((sampleDates.length === 0 || sampleDates[sampleDates.length - 1] !== endISO) && (!customDateMatcher || customDateMatcher(endISO))) {
           sampleDates.push(endISO);
         }
+        if (sampleDates.length === 0) sampleDates.push(endISO);
 
         let running = hasCatFilter ? 0 : (initialNetWorth + undatedDelta);
         let idx = 0;
@@ -5759,7 +5925,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         }
         const points = sampleDates.map(d => {
           while (idx < sortedDates.length && sortedDates[idx] <= d) {
-            running += dailyDeltas.get(sortedDates[idx]);
+            if (!hasCatFilter || !customDateMatcher || customDateMatcher(sortedDates[idx])) {
+              running += dailyDeltas.get(sortedDates[idx]);
+            }
             idx++;
           }
           return { date: d, value: Math.round(running * 100) / 100 };
@@ -11414,20 +11582,16 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               <div class="pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
                 ${series.range === 'ym' ? `
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="inline-flex items-center gap-1.5 font-medium text-[var(--muted-foreground)]">
+                    <span class="inline-flex items-center gap-1.5 font-medium text-[var(--muted-foreground)] shrink-0">
                       <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(--primary);"></span>
                       <span>${compareEnabled ? 'Periodo A:' : 'Periodo:'}</span>
                     </span>
-                    <select id="nw-year" aria-label="Anno periodo" class="input-field rounded-lg px-2.5 py-1 text-xs">
-                      ${availableYears.map(y => `<option value="${esc(y)}" ${y === ui.nwYear ? 'selected' : ''}>${esc(y)}</option>`).join('')}
-                    </select>
-                    <select id="nw-month" aria-label="Mese periodo" class="input-field rounded-lg px-2.5 py-1 text-xs">
-                      <option value="all" ${ui.nwMonth === 'all' ? 'selected' : ''}>Tutto l'anno</option>
-                      ${MONTHS_IT.map((mName, idx) => {
-                        const val = String(idx + 1).padStart(2, '0');
-                        return `<option value="${val}" ${val === ui.nwMonth ? 'selected' : ''}>${esc(mName)}</option>`;
-                      }).join('')}
-                    </select>
+                    <div style="min-width: 112px;">
+                      ${renderMultiFilterButton('nw-year', 'years', ui.nwYears, 'Tutti gli anni', 'w-full py-1.5')}
+                    </div>
+                    <div style="min-width: 138px;">
+                      ${renderMultiFilterButton('nw-month', 'months', ui.nwMonths, 'Tutti i mesi', 'w-full py-1.5')}
+                    </div>
                   </div>
                 ` : `
                   <div class="inline-flex items-center gap-1.5 font-medium text-[var(--muted-foreground)]">
@@ -11438,20 +11602,16 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
                 ${compareEnabled ? `
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="inline-flex items-center gap-1.5 font-medium text-[var(--muted-foreground)]">
+                    <span class="inline-flex items-center gap-1.5 font-medium text-[var(--muted-foreground)] shrink-0">
                       <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(--warning);"></span>
                       <span>Confronta con (B):</span>
                     </span>
-                    <select id="ov-cmp-year" aria-label="Anno confronto" class="input-field rounded-lg px-2.5 py-1 text-xs">
-                      ${availableYears.map(y => `<option value="${esc(y)}" ${y === ui.compareYear ? 'selected' : ''}>${esc(y)}</option>`).join('')}
-                    </select>
-                    <select id="ov-cmp-month" aria-label="Mese confronto" class="input-field rounded-lg px-2.5 py-1 text-xs">
-                      <option value="all" ${ui.compareMonth === 'all' ? 'selected' : ''}>Tutto l'anno</option>
-                      ${MONTHS_IT.map((mName, idx) => {
-                        const val = String(idx + 1).padStart(2, '0');
-                        return `<option value="${val}" ${val === ui.compareMonth ? 'selected' : ''}>${esc(mName)}</option>`;
-                      }).join('')}
-                    </select>
+                    <div style="min-width: 112px;">
+                      ${renderMultiFilterButton('ov-cmp-year', 'years', ui.compareYears, 'Tutti gli anni', 'w-full py-1.5')}
+                    </div>
+                    <div style="min-width: 138px;">
+                      ${renderMultiFilterButton('ov-cmp-month', 'months', ui.compareMonths, 'Tutti i mesi', 'w-full py-1.5')}
+                    </div>
                   </div>
                 ` : ''}
               </div>
@@ -11540,20 +11700,22 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           coordsB,
           startValueB: compareSeries ? compareSeries.startValue : 0,
           compareLabel,
+          availableYears,
           hideNumbers,
         };
       }
 
       function attachNetWorthChartInteractions(container, chartData) {
+        const availYears = chartData?.availableYears || getAvailableYears({ includeAdjacent: true });
         container.querySelectorAll('[data-nw-range]').forEach(btn => {
           btn.addEventListener('click', () => {
             const nextRange = btn.getAttribute('data-nw-range');
             if (nextRange && nextRange !== ui.netWorthRange) {
               ui.netWorthRange = nextRange;
-              if (nextRange === 'ym' && !ui.nwYear) {
+              if (nextRange === 'ym' && (!Array.isArray(ui.nwYears) || ui.nwYears.length === 0)) {
                 const [y, m] = String(ui.selectedMonth || currentMonthKey()).split('-');
-                ui.nwYear = y;
-                ui.nwMonth = m;
+                ui.nwYears = [y];
+                ui.nwMonths = [m];
               }
               ui.expandedOverviewCat = null;
               render();
@@ -11561,29 +11723,59 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           });
         });
 
-        container.querySelector('#nw-year')?.addEventListener('change', (e) => {
-          ui.nwYear = e.target.value;
-          ui.netWorthRange = 'ym';
-          ui.expandedOverviewCat = null;
-          render();
+        container.querySelector('#nw-year')?.addEventListener('click', () => {
+          openMultiFilterPickerModal({
+            kind: 'years',
+            selected: ui.nwYears,
+            options: availYears,
+            title: ui.compareEnabled ? 'Seleziona anni (Periodo A)' : 'Seleziona uno o più anni',
+            onApply: (next) => {
+              ui.nwYears = next;
+              ui.netWorthRange = 'ym';
+              ui.expandedOverviewCat = null;
+              render();
+            },
+          });
         });
-        container.querySelector('#nw-month')?.addEventListener('change', (e) => {
-          ui.nwMonth = e.target.value;
-          ui.netWorthRange = 'ym';
-          ui.expandedOverviewCat = null;
-          render();
+        container.querySelector('#nw-month')?.addEventListener('click', () => {
+          openMultiFilterPickerModal({
+            kind: 'months',
+            selected: ui.nwMonths,
+            title: ui.compareEnabled ? 'Seleziona mesi (Periodo A)' : 'Seleziona uno o più mesi',
+            onApply: (next) => {
+              ui.nwMonths = next;
+              ui.netWorthRange = 'ym';
+              ui.expandedOverviewCat = null;
+              render();
+            },
+          });
         });
         container.querySelector('#ov-toggle-compare')?.addEventListener('click', () => {
           ui.compareEnabled = !ui.compareEnabled;
           render();
         });
-        container.querySelector('#ov-cmp-year')?.addEventListener('change', (e) => {
-          ui.compareYear = e.target.value;
-          render();
+        container.querySelector('#ov-cmp-year')?.addEventListener('click', () => {
+          openMultiFilterPickerModal({
+            kind: 'years',
+            selected: ui.compareYears,
+            options: availYears,
+            title: 'Seleziona anni di confronto (Periodo B)',
+            onApply: (next) => {
+              ui.compareYears = next;
+              render();
+            },
+          });
         });
-        container.querySelector('#ov-cmp-month')?.addEventListener('change', (e) => {
-          ui.compareMonth = e.target.value;
-          render();
+        container.querySelector('#ov-cmp-month')?.addEventListener('click', () => {
+          openMultiFilterPickerModal({
+            kind: 'months',
+            selected: ui.compareMonths,
+            title: 'Seleziona mesi di confronto (Periodo B)',
+            onApply: (next) => {
+              ui.compareMonths = next;
+              render();
+            },
+          });
         });
         container.querySelector('#ov-chart-accounts')?.addEventListener('click', () => {
           openMultiFilterPickerModal({
@@ -11717,8 +11909,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const selMonthIdx = Math.max(1, Math.min(12, parseInt(selMonthRaw, 10) || 1));
         const selMonthPadded = String(selMonthIdx).padStart(2, '0');
         const ovYears = getAvailableYears({ includeAdjacent: true, extraYear: selYearStr });
-        if (ui.nwYear && !ovYears.includes(ui.nwYear)) ovYears.push(ui.nwYear);
-        if (ui.compareYear && !ovYears.includes(ui.compareYear)) ovYears.push(ui.compareYear);
+        for (const y of [...(ui.nwYears || []), ...(ui.compareYears || [])]) {
+          if (y && !ovYears.includes(y)) ovYears.push(y);
+        }
         ovYears.sort((a, b) => b.localeCompare(a));
 
         const budgetReport = computeBudgetReport(ui.selectedMonth);
@@ -11730,10 +11923,11 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         };
         let netWorthSeries;
         let chartPeriodLabel = '';
+        let nwDateFilter = null;
         if (ui.netWorthRange === 'ym') {
-          const ymBounds = getYearMonthBounds(ui.nwYear || selYearStr, ui.nwMonth || 'all');
-          netWorthSeries = computeNetWorthSeries('ym', null, ymBounds, ovChartFilters);
-          chartPeriodLabel = ymBounds.label;
+          nwDateFilter = buildDateMultiFilter(ui.nwYears, ui.nwMonths, ovYears);
+          netWorthSeries = computeNetWorthSeries('ym', null, nwDateFilter.bounds, ovChartFilters);
+          chartPeriodLabel = nwDateFilter.label;
         } else {
           netWorthSeries = computeNetWorthSeries(ui.netWorthRange, periodEndISO, null, ovChartFilters);
           if (ui.netWorthRange === 'all') {
@@ -11744,12 +11938,12 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         }
 
         let compareSeries = null;
-        let compareBounds = null;
+        let compareDateFilter = null;
         let compareLabel = '';
         if (ui.compareEnabled) {
-          compareBounds = getYearMonthBounds(ui.compareYear || selYearStr, ui.compareMonth || 'all');
-          compareSeries = computeNetWorthSeries('ym', null, compareBounds, ovChartFilters);
-          compareLabel = compareBounds.label;
+          compareDateFilter = buildDateMultiFilter(ui.compareYears, ui.compareMonths, ovYears);
+          compareSeries = computeNetWorthSeries('ym', null, compareDateFilter.bounds, ovChartFilters);
+          compareLabel = compareDateFilter.label;
         }
 
         const netWorthChart = renderNetWorthChartSection(netWorthSeries, {
@@ -11785,11 +11979,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const ovAccMatcher = buildAccountFilterMatcher(ui.ovAccountFilters);
         const ovCatTokens = ui.ovCategoryFilters || [];
 
-        const filterPostedByBounds = (startISO, endISO) => data.transactions.filter(tx => {
+        const filterPostedByBounds = (startISO, endISO, customDateFn = null) => data.transactions.filter(tx => {
           if (isPendingTx(tx)) return false;
           const d = tx.date || '';
-          if (startISO && (!d || d < startISO)) return false;
-          if (endISO && (!d || d > endISO)) return false;
+          if (customDateFn) {
+            if (!customDateFn(d)) return false;
+          } else {
+            if (startISO && (!d || d < startISO)) return false;
+            if (endISO && (!d || d > endISO)) return false;
+          }
           if (ovAccMatcher.active && !ovAccMatcher.matchesTx(tx)) return false;
           return true;
         });
@@ -11840,14 +12038,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         const chartTxsA = filterPostedByBounds(
           netWorthSeries.startISO,
-          ui.netWorthRange === 'all' && ui.overviewAllTime ? null : netWorthSeries.endISO
+          ui.netWorthRange === 'all' && ui.overviewAllTime ? null : netWorthSeries.endISO,
+          nwDateFilter ? nwDateFilter.matchesDate : null
         );
         const breakdownA = computeExpenseBreakdown(chartTxsA);
         const catBreakdown = breakdownA.list;
         const chartExpenseTotal = breakdownA.total;
 
-        const breakdownB = ui.compareEnabled && compareBounds
-          ? computeExpenseBreakdown(filterPostedByBounds(compareBounds.startISO, compareBounds.endISO))
+        const breakdownB = ui.compareEnabled && compareDateFilter
+          ? computeExpenseBreakdown(filterPostedByBounds(null, null, compareDateFilter.matchesDate))
           : null;
 
         const buildDonutSvg = (list, totalVal, size = 152, radius = 56, strokeWidth = 18) => {
@@ -12240,7 +12439,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                         const pct = chartExpenseTotal > 0 ? Math.round((cat.total / chartExpenseTotal) * 100) : 0;
                         const isExpanded = ui.expandedOverviewCat === cat.id;
                         const subs = Array.from(cat.subs.values()).sort((a, b) => b.total - a.total);
-                        const isSingleMonth = (!ui.overviewAllTime && ui.netWorthRange === 'all') || (ui.netWorthRange === 'ym' && ui.nwMonth !== 'all');
+                        const isSingleMonth = (!ui.overviewAllTime && ui.netWorthRange === 'all') || (ui.netWorthRange === 'ym' && ui.nwYears.length === 1 && ui.nwMonths.length === 1);
                         const catBud = isSingleMonth ? getBudgetFor(cat.id, null) : null;
                         return `
                           <div class="rounded-lg border border-[var(--card-border)] overflow-hidden">
@@ -12319,8 +12518,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         const syncChartToSelectedMonth = () => {
           const [y, m] = String(ui.selectedMonth || currentMonthKey()).split('-');
-          ui.nwYear = y;
-          ui.nwMonth = m;
+          ui.nwYears = [y];
+          ui.nwMonths = [m];
           ui.netWorthRange = 'ym';
         };
         container.querySelector('#ov-prev-month')?.addEventListener('click', () => {
@@ -12750,7 +12949,11 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       // View 2: Movimenti (Transactions Ledger)
       // =========================================================================
       function renderTransactions(container) {
-        const years = getAvailableYears({ includeAdjacent: false, extraYear: ui.txYear !== 'all' ? ui.txYear : '' });
+        const years = getAvailableYears({ includeAdjacent: false });
+        for (const y of ui.txYears || []) {
+          if (y && !years.includes(y)) years.push(y);
+        }
+        years.sort((a, b) => b.localeCompare(a));
         const pendingAll = getPendingTransactions();
         const parseFilterAmount = (raw) => {
           const s = String(raw == null ? '' : raw).trim().replace(/[€\s]/g, '').replace(',', '.');
@@ -12765,14 +12968,14 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const amtMaxVal = ui.txAmountMode === 'between' ? parseFilterAmount(ui.txAmountMax) : NaN;
           const accMatcher = buildAccountFilterMatcher(ui.txAccountFilters);
           const catTokens = ui.txCategoryFilters || [];
+          const txDateFilter = buildDateMultiFilter(ui.txYears, ui.txMonths, years);
 
           const filtered = data.transactions
             .filter(tx => {
               if (ui.txStatusFilter === 'pending' && !isPendingTx(tx)) return false;
               if (ui.txStatusFilter === 'posted' && isPendingTx(tx)) return false;
               if (ui.txType !== 'all' && tx.type !== ui.txType) return false;
-              if (ui.txYear !== 'all' && !(tx.date || '').startsWith(`${ui.txYear}-`)) return false;
-              if (ui.txMonthNum !== 'all' && (tx.date || '').slice(5, 7) !== ui.txMonthNum) return false;
+              if (txDateFilter.active && !txDateFilter.matchesDate(tx.date)) return false;
 
               if (accMatcher.active && !accMatcher.matchesTx(tx)) return false;
 
@@ -12860,8 +13063,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         };
 
         const activeFilterCount = [
-          ui.txYear !== 'all',
-          ui.txMonthNum !== 'all',
+          ui.txYears.length > 0,
+          ui.txMonths.length > 0,
           ui.txType !== 'all',
           ui.txAccountFilters.length > 0,
           ui.txCategoryFilters.length > 0,
@@ -12906,17 +13109,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
               <div class="${ui.mobileFiltersOpen ? 'grid' : 'hidden'} sm:grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 <div class="grid grid-cols-2 gap-2">
-                  <select id="f-year" aria-label="Seleziona anno" class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm">
-                    <option value="all" ${ui.txYear === 'all' ? 'selected' : ''}>Tutti gli anni</option>
-                    ${years.map(y => `<option value="${esc(y)}" ${ui.txYear === y ? 'selected' : ''}>${esc(y)}</option>`).join('')}
-                  </select>
-                  <select id="f-month" aria-label="Seleziona mese" class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm" ${ui.txYear === 'all' ? 'disabled' : ''}>
-                    <option value="all" ${ui.txMonthNum === 'all' ? 'selected' : ''}>${ui.txYear === 'all' ? 'Mese (scegli anno)' : 'Tutti i mesi'}</option>
-                    ${MONTHS_IT.map((mName, idx) => {
-                      const val = String(idx + 1).padStart(2, '0');
-                      return `<option value="${val}" ${ui.txMonthNum === val ? 'selected' : ''}>${esc(mName)}</option>`;
-                    }).join('')}
-                  </select>
+                  ${renderMultiFilterButton('f-year', 'years', ui.txYears, 'Tutti gli anni', 'w-full')}
+                  ${renderMultiFilterButton('f-month', 'months', ui.txMonths, 'Tutti i mesi', 'w-full')}
                 </div>
                 <select id="f-type" class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm">
                   <option value="all" ${ui.txType === 'all' ? 'selected' : ''}>Tutti i tipi</option>
@@ -13154,14 +13348,28 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           shareBinaryFile(filename, XLSX_MIME, xlsxBytes, `Movimenti Gestione Spese (${suffix})`);
         });
         container.querySelector('#toggle-mobile-filters')?.addEventListener('click', () => { ui.mobileFiltersOpen = !ui.mobileFiltersOpen; render(); });
-        container.querySelector('#f-year')?.addEventListener('change', (e) => {
-          ui.txYear = e.target.value;
-          if (ui.txYear === 'all') ui.txMonthNum = 'all';
-          render();
+        container.querySelector('#f-year')?.addEventListener('click', () => {
+          openMultiFilterPickerModal({
+            kind: 'years',
+            selected: ui.txYears,
+            options: years,
+            title: 'Filtra movimenti per anno',
+            onApply: (next) => {
+              ui.txYears = next;
+              render();
+            },
+          });
         });
-        container.querySelector('#f-month')?.addEventListener('change', (e) => {
-          ui.txMonthNum = e.target.value;
-          render();
+        container.querySelector('#f-month')?.addEventListener('click', () => {
+          openMultiFilterPickerModal({
+            kind: 'months',
+            selected: ui.txMonths,
+            title: 'Filtra movimenti per mese',
+            onApply: (next) => {
+              ui.txMonths = next;
+              render();
+            },
+          });
         });
         container.querySelector('#f-type')?.addEventListener('change', (e) => { ui.txType = e.target.value; render(); });
         container.querySelector('#f-account')?.addEventListener('click', () => {
