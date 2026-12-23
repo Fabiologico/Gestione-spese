@@ -1800,8 +1800,8 @@ notify pgrst, 'reload schema';`;
         supported: false,
         apkVersionCode: 56,
         apkVersionName: '1.23.0',
-        activeVersionCode: 68,
-        activeVersionName: '1.26.1',
+        activeVersionCode: 69,
+        activeVersionName: '1.26.2',
         isOtaActive: false,
         autoUpdate: true,
         status: 'idle',
@@ -3547,6 +3547,22 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return { accounts: [], subaccounts: [], categories: [], subcategories: [], budgets: [], transactions: [] };
       }
 
+      function emptyRecentTombstones() {
+        return { accounts: {}, subaccounts: {}, categories: {}, subcategories: {}, budgets: {}, transactions: {} };
+      }
+
+      function pruneRecentTombstones(map) {
+        const cutoff = Date.now() - 30 * 86400000;
+        const out = emptyRecentTombstones();
+        for (const tbl of Object.keys(out)) {
+          const src = map && map[tbl] && typeof map[tbl] === 'object' ? map[tbl] : {};
+          for (const [id, ts] of Object.entries(src)) {
+            if (typeof ts === 'number' && ts >= cutoff) out[tbl][id] = ts;
+          }
+        }
+        return out;
+      }
+
       function loadSyncMeta() {
         const defaults = {
           url: 'https://vercbzehoeytqgwzkabm.supabase.co',
@@ -3555,6 +3571,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           session: null, // { access_token, refresh_token, expires_at, user: { id, email } }
           lastSyncAt: null,
           deletedIds: emptyDeletedIds(),
+          recentTombstones: emptyRecentTombstones(),
         };
         try {
           const raw = localStorage.getItem(SYNC_META_KEY);
@@ -3566,6 +3583,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               url: parsed.url || defaults.url,
               anonKey: parsed.anonKey || defaults.anonKey,
               deletedIds: { ...emptyDeletedIds(), ...(parsed.deletedIds || {}) },
+              recentTombstones: pruneRecentTombstones(parsed.recentTombstones),
             };
           }
         } catch (_) {}
@@ -3584,19 +3602,31 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         status: syncMeta.session?.access_token ? 'idle' : 'local', // 'local' | 'idle' | 'syncing' | 'synced' | 'error'
         lastError: null,
         debounceTimer: null,
+        pendingResync: false,
       };
 
       if (!storageAvailable) {
         document.getElementById('storage-warning').classList.remove('hidden');
       }
 
+      function hasPendingLocalDeletes() {
+        return Object.values(syncMeta.deletedIds || {}).some(arr => Array.isArray(arr) && arr.length > 0);
+      }
+
       function recordDelete(table, id) {
         if (isDemoMode || !id) return;
         const arr = syncMeta.deletedIds[table];
+        let changed = false;
         if (arr && !arr.includes(id)) {
           arr.push(id);
-          saveSyncMeta();
+          changed = true;
         }
+        if (!syncMeta.recentTombstones) syncMeta.recentTombstones = emptyRecentTombstones();
+        if (syncMeta.recentTombstones[table]) {
+          syncMeta.recentTombstones[table][id] = Date.now();
+          changed = true;
+        }
+        if (changed) saveSyncMeta();
       }
 
       function syncDailyStatsSnapshotToAndroid() {
@@ -4399,7 +4429,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       }
 
       // Flatten nested local data -> relational Supabase rows
-      function toRelationalRows(d, userId) {
+      function toRelationalRows(d, userId, fallbackTs = '1970-01-01T00:00:00.000Z') {
         const accounts = [];
         const subaccounts = [];
         d.accounts.forEach((a, idx) => {
@@ -4411,7 +4441,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             color: a.color || '--chart-1',
             initial_balance: Number(a.initialBalance) || 0,
             sort_order: idx,
-            updated_at: a.updatedAt || nowISO(),
+            updated_at: a.updatedAt || fallbackTs,
           });
           (a.subaccounts || []).forEach((s, sIdx) => {
             subaccounts.push({
@@ -4421,7 +4451,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               name: s.name,
               initial_balance: Number(s.initialBalance) || 0,
               sort_order: sIdx,
-              updated_at: s.updatedAt || nowISO(),
+              updated_at: s.updatedAt || fallbackTs,
             });
           });
         });
@@ -4436,7 +4466,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             kind: c.kind || 'expense',
             color: c.color || '--chart-1',
             sort_order: idx,
-            updated_at: c.updatedAt || nowISO(),
+            updated_at: c.updatedAt || fallbackTs,
           });
           (c.subcategories || []).forEach((s, sIdx) => {
             subcategories.push({
@@ -4445,7 +4475,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               category_id: c.id,
               name: s.name,
               sort_order: sIdx,
-              updated_at: s.updatedAt || nowISO(),
+              updated_at: s.updatedAt || fallbackTs,
             });
           });
         });
@@ -4457,7 +4487,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           subcategory_id: b.subcategoryId || null,
           monthly_limit: Number(b.monthlyLimit) || 0,
           alert_threshold: Number(b.alertThreshold) || 80,
-          updated_at: b.updatedAt || nowISO(),
+          updated_at: b.updatedAt || fallbackTs,
         }));
 
         const encodeNoteForSupabase = (note, status, sourceApp, splits) => {
@@ -4574,7 +4604,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               category_id: cat,
               subcategory_id: scat,
               note: encodeNoteForSupabase(t.note, t.status, t.sourceApp, t.type !== 'transfer' ? t.splits : null),
-              updated_at: t.updatedAt || nowISO(),
+              updated_at: t.updatedAt || fallbackTs,
             };
           }),
           ...(d.scheduled || []).map(r => {
@@ -4598,7 +4628,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               category_id: cat,
               subcategory_id: scat,
               note: encodeScheduledNoteForSupabase(r),
-              updated_at: r.updatedAt || nowISO(),
+              updated_at: r.updatedAt || fallbackTs,
             };
           }),
           ...(d.rules || []).map(rl => {
@@ -4626,7 +4656,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               category_id: null,
               subcategory_id: null,
               note: encodeRuleNoteForSupabase(rl),
-              updated_at: rl.updatedAt || nowISO(),
+              updated_at: rl.updatedAt || fallbackTs,
             };
           }),
         ];
@@ -4650,7 +4680,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             category_id: null,
             subcategory_id: null,
             note: `[[IMPOSTAZIONI_NOTIFICHE|${encodeURIComponent(JSON.stringify(notifSettings))}]]`,
-            updated_at: notifSettings.updatedAt || nowISO(),
+            updated_at: notifSettings.updatedAt || fallbackTs,
           });
         }
 
@@ -4882,22 +4912,40 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         };
       }
 
-      function mergeRowsLWW(localRows, remoteRows, deletedSet) {
+      function mergeRowsLWW(localRows, remoteRows, deletedSet, lastSyncMs = 0, tombstones = null) {
         const byId = new Map();
         const toPush = [];
+        const redeleteIds = [];
+        const tombMap = tombstones && typeof tombstones === 'object' ? tombstones : null;
 
         for (const r of remoteRows) {
-          if (!deletedSet.has(r.id)) byId.set(r.id, r);
+          if (deletedSet.has(r.id)) continue;
+          const tombTs = tombMap ? tombMap[r.id] : 0;
+          if (tombTs) {
+            const rt = Date.parse(r.updated_at || 0) || 0;
+            if (rt <= tombTs) {
+              redeleteIds.push(r.id);
+              continue;
+            }
+          }
+          byId.set(r.id, r);
         }
 
         for (const l of localRows) {
           if (deletedSet.has(l.id)) continue;
+          const tombTs = tombMap ? tombMap[l.id] : 0;
+          const lt = Date.parse(l.updated_at || 0) || 0;
+          if (tombTs && lt <= tombTs) continue;
           const r = byId.get(l.id);
           if (!r) {
-            byId.set(l.id, l);
-            toPush.push(l);
+            if (lastSyncMs > 0 && l.id !== 'cfg_notif_settings' && lt <= lastSyncMs) {
+              // Row existed before our last successful sync and is now gone from Supabase -> deleted remotely!
+              continue;
+            }
+            const pushRow = lt === 0 ? { ...l, updated_at: nowISO() } : l;
+            byId.set(pushRow.id, pushRow);
+            toPush.push(pushRow);
           } else {
-            const lt = Date.parse(l.updated_at || 0) || 0;
             const rt = Date.parse(r.updated_at || 0) || 0;
             if (lt > rt) {
               byId.set(l.id, l);
@@ -4909,6 +4957,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return {
           merged: Array.from(byId.values()).sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)),
           toPush,
+          redeleteIds,
         };
       }
 
@@ -4921,7 +4970,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           if (!silent) showToast('Configura e accedi a Supabase prima di sincronizzare', 'error');
           return false;
         }
-        if (syncRuntime.status === 'syncing') return false;
+        if (syncRuntime.status === 'syncing') {
+          if (mode === 'merge') syncRuntime.pendingResync = true;
+          return false;
+        }
 
         syncRuntime.status = 'syncing';
         syncRuntime.lastError = null;
@@ -4929,6 +4981,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         try {
           const userId = syncMeta.session.user.id;
+          const tables = ['transactions', 'budgets', 'subcategories', 'categories', 'subaccounts', 'accounts'];
 
           if (mode === 'push-overwrite') {
             // Child-before-parent delete, then full parent-before-child upload
@@ -4939,7 +4992,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             await sbDeleteAllUserRows('subaccounts', userId);
             await sbDeleteAllUserRows('accounts', userId);
 
-            const rows = toRelationalRows(data, userId);
+            const rows = toRelationalRows(data, userId, nowISO());
             await sbUpsert('accounts', rows.accounts);
             await sbUpsert('subaccounts', rows.subaccounts);
             await sbUpsert('categories', rows.categories);
@@ -4967,16 +5020,22 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             if (rebuilt.notifSettings) applyNotifSettingsSnapshot(rebuilt.notifSettings);
             ui.expandedAccounts = new Set(data.accounts.map(a => a.id));
             syncMeta.deletedIds = emptyDeletedIds();
+            syncMeta.recentTombstones = emptyRecentTombstones();
             saveDataLocal(data);
           } else {
-            // Bidirectional LWW merge
+            // Bidirectional LWW merge with safe delete snapshotting & multi-device delete propagation
+            const flushedDeleted = {};
+            for (const tbl of tables) {
+              flushedDeleted[tbl] = Array.from(new Set(syncMeta.deletedIds[tbl] || []));
+            }
+            const lastSyncMs = Date.parse(syncMeta.lastSyncAt || 0) || 0;
+            syncMeta.recentTombstones = pruneRecentTombstones(syncMeta.recentTombstones);
+            const tombstones = syncMeta.recentTombstones;
+
             // 1. Flush pending deletions (child -> parent)
-            await sbDeleteIds('transactions', syncMeta.deletedIds.transactions);
-            await sbDeleteIds('budgets', syncMeta.deletedIds.budgets);
-            await sbDeleteIds('subcategories', syncMeta.deletedIds.subcategories);
-            await sbDeleteIds('categories', syncMeta.deletedIds.categories);
-            await sbDeleteIds('subaccounts', syncMeta.deletedIds.subaccounts);
-            await sbDeleteIds('accounts', syncMeta.deletedIds.accounts);
+            for (const tbl of tables) {
+              await sbDeleteIds(tbl, flushedDeleted[tbl]);
+            }
 
             // 2. Fetch remote snapshot
             const [rAcc, rSubAcc, rCat, rSubCat, rBud, rTx] = await Promise.all([
@@ -4988,35 +5047,44 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               sbSelectAll('transactions', 'date.desc,id.asc'),
             ]);
 
-            const localRows = toRelationalRows(data, userId);
+            // Union flushed deletions with any new deletions recorded while fetch was in flight
+            const delSet = (tbl) => new Set([...(flushedDeleted[tbl] || []), ...(syncMeta.deletedIds[tbl] || [])]);
 
-            const mAcc = mergeRowsLWW(localRows.accounts, rAcc, new Set(syncMeta.deletedIds.accounts));
+            const localRows = toRelationalRows(data, userId, '1970-01-01T00:00:00.000Z');
+
+            const mAcc = mergeRowsLWW(localRows.accounts, rAcc, delSet('accounts'), lastSyncMs, tombstones.accounts);
             const validAccIds = new Set(mAcc.merged.map(a => a.id));
 
             const mSubAcc = mergeRowsLWW(
               localRows.subaccounts.filter(s => validAccIds.has(s.account_id)),
               rSubAcc.filter(s => validAccIds.has(s.account_id)),
-              new Set(syncMeta.deletedIds.subaccounts)
+              delSet('subaccounts'),
+              lastSyncMs,
+              tombstones.subaccounts
             );
             const validSubAccIds = new Set(mSubAcc.merged.map(s => s.id));
 
-            const mCat = mergeRowsLWW(localRows.categories, rCat, new Set(syncMeta.deletedIds.categories));
+            const mCat = mergeRowsLWW(localRows.categories, rCat, delSet('categories'), lastSyncMs, tombstones.categories);
             const validCatIds = new Set(mCat.merged.map(c => c.id));
 
             const mSubCat = mergeRowsLWW(
               localRows.subcategories.filter(s => validCatIds.has(s.category_id)),
               rSubCat.filter(s => validCatIds.has(s.category_id)),
-              new Set(syncMeta.deletedIds.subcategories)
+              delSet('subcategories'),
+              lastSyncMs,
+              tombstones.subcategories
             );
             const validSubCatIds = new Set(mSubCat.merged.map(s => s.id));
 
             const mBud = mergeRowsLWW(
               localRows.budgets.filter(b => validCatIds.has(b.category_id) && (!b.subcategory_id || validSubCatIds.has(b.subcategory_id))),
               rBud.filter(b => validCatIds.has(b.category_id) && (!b.subcategory_id || validSubCatIds.has(b.subcategory_id))),
-              new Set(syncMeta.deletedIds.budgets)
+              delSet('budgets'),
+              lastSyncMs,
+              tombstones.budgets
             );
 
-            const mTx = mergeRowsLWW(localRows.transactions, rTx, new Set(syncMeta.deletedIds.transactions));
+            const mTx = mergeRowsLWW(localRows.transactions, rTx, delSet('transactions'), lastSyncMs, tombstones.transactions);
             for (const row of mTx.toPush) {
               if (row.account_id && !validAccIds.has(row.account_id)) row.account_id = null;
               if (row.subaccount_id && (!row.account_id || !validSubAccIds.has(row.subaccount_id))) row.subaccount_id = null;
@@ -5025,6 +5093,14 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               if (row.category_id && !validCatIds.has(row.category_id)) row.category_id = null;
               if (row.subcategory_id && (!row.category_id || !validSubCatIds.has(row.subcategory_id))) row.subcategory_id = null;
             }
+
+            // 2b. Re-delete any zombie rows pushed back by an older client
+            if (mTx.redeleteIds.length) await sbDeleteIds('transactions', mTx.redeleteIds);
+            if (mBud.redeleteIds.length) await sbDeleteIds('budgets', mBud.redeleteIds);
+            if (mSubCat.redeleteIds.length) await sbDeleteIds('subcategories', mSubCat.redeleteIds);
+            if (mCat.redeleteIds.length) await sbDeleteIds('categories', mCat.redeleteIds);
+            if (mSubAcc.redeleteIds.length) await sbDeleteIds('subaccounts', mSubAcc.redeleteIds);
+            if (mAcc.redeleteIds.length) await sbDeleteIds('accounts', mAcc.redeleteIds);
 
             // 3. Push local-newer rows (parent -> child)
             await sbUpsert('accounts', mAcc.toPush);
@@ -5051,7 +5127,12 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             data.rules = rebuilt.rules || [];
             if (rebuilt.notifSettings) applyNotifSettingsSnapshot(rebuilt.notifSettings);
             for (const a of data.accounts) ui.expandedAccounts.add(a.id);
-            syncMeta.deletedIds = emptyDeletedIds();
+
+            // Only clear the IDs we actually flushed — keep any deletions made while this sync was in flight!
+            for (const tbl of tables) {
+              const flushedSet = new Set(flushedDeleted[tbl]);
+              syncMeta.deletedIds[tbl] = (syncMeta.deletedIds[tbl] || []).filter(id => !flushedSet.has(id));
+            }
             saveDataLocal(data);
           }
 
@@ -5061,6 +5142,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           syncRuntime.lastError = null;
           render();
           if (!silent) showToast('Sincronizzazione con Supabase completata', 'success');
+          if (syncRuntime.pendingResync || hasPendingLocalDeletes()) {
+            syncRuntime.pendingResync = false;
+            setTimeout(() => syncWithSupabase('merge', true), 150);
+          }
           return true;
         } catch (err) {
           syncRuntime.status = 'error';
@@ -5068,6 +5153,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           logAppEvent('supabase', 'error', syncRuntime.lastError, `mode=${mode}`);
           render();
           if (!silent) showToast(syncRuntime.lastError, 'error');
+          if (syncRuntime.pendingResync) {
+            syncRuntime.pendingResync = false;
+            setTimeout(() => syncWithSupabase('merge', true), 1500);
+          }
           return false;
         }
       }
@@ -19736,7 +19825,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         renderSyncPill();
       };
       window.__canAutoReloadForOta = () => {
-        return !authRuntime.locked && !authRuntime.onboarding && !authRuntime.recoveryOpen && modalRoot.classList.contains('hidden');
+        return !authRuntime.locked && !authRuntime.onboarding && !authRuntime.recoveryOpen && modalRoot.classList.contains('hidden') && syncRuntime.status !== 'syncing' && !hasPendingLocalDeletes();
       };
       window.__onAppUpdateState = (stateJson) => {
         const prevStatus = appUpdateState.status;
