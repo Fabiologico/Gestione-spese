@@ -1800,8 +1800,8 @@ notify pgrst, 'reload schema';`;
         supported: false,
         apkVersionCode: 56,
         apkVersionName: '1.23.0',
-        activeVersionCode: 64,
-        activeVersionName: '1.24.3',
+        activeVersionCode: 65,
+        activeVersionName: '1.24.4',
         isOtaActive: false,
         autoUpdate: true,
         status: 'idle',
@@ -5120,6 +5120,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         txCategoryFilter: 'all',
         txYear: 'all',
         txMonthNum: 'all',
+        txSort: 'date_desc', // 'date_desc' | 'date_asc' | 'amount_asc' | 'amount_desc' | 'desc_asc' | 'desc_desc'
+        txAmountMode: 'all', // 'all' | 'eq' | 'between'
+        txAmountMin: '',
+        txAmountMax: '',
         get txMonth() {
           if (this.txYear === 'all' && this.txMonthNum === 'all') return 'all';
           if (this.txYear !== 'all' && this.txMonthNum !== 'all') return `${this.txYear}-${this.txMonthNum}`;
@@ -11605,12 +11609,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                     <section data-web-acc-id="${esc(acc.id)}" ${isWebReorder ? 'draggable="true"' : ''} class="accounts-masonry-item surface-card rounded-xl overflow-hidden">
                       <!-- Parent Account Header -->
                       <div class="px-4 py-3.5 flex items-center justify-between gap-3 border-b border-[var(--card-border)]" style="${isWebReorder ? 'cursor: grab;' : ''}">
-                        <div class="flex items-center gap-2 min-w-0">
+                        <div class="flex items-center gap-2 min-w-0 flex-1">
                           ${isWebReorder ? `<span class="drag-grip p-0.5 shrink-0" title="Trascina per spostare questo conto">${GRIP_ICON}</span>` : ''}
                           <span class="w-3 h-3 rounded-full shrink-0" style="background-color: var(${acc.color});"></span>
-                          <h3 class="text-sm sm:text-base font-semibold truncate">${esc(acc.name)}</h3>
+                          <button type="button" data-acc-filter="acc:${esc(acc.id)}" title="Vedi tutti i movimenti di ${esc(acc.name)} (inclusi i sottoconti)"
+                            class="text-sm sm:text-base font-semibold truncate text-left hover:underline cursor-pointer block max-w-full">
+                            ${esc(acc.name)}
+                          </button>
                         </div>
-                        <button type="button" data-acc-filter="acc:${esc(acc.id)}" title="Vedi movimenti"
+                        <button type="button" data-acc-filter="acc:${esc(acc.id)}" title="Vedi tutti i movimenti di ${esc(acc.name)} (inclusi i sottoconti)"
                           class="text-base font-semibold tabular-nums hover:underline cursor-pointer shrink-0"
                           style="color: ${!hideNums && total < 0 ? 'var(--error)' : 'var(--foreground)'};">
                           ${fmtCurrency(total)}
@@ -11763,6 +11770,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             ui.txCategoryFilter = 'all';
             ui.txType = 'all';
             ui.txMonth = 'all';
+            ui.txSearch = '';
+            ui.txAmountMode = 'all';
+            ui.txAmountMin = '';
+            ui.txAmountMax = '';
             render();
           });
         });
@@ -11797,8 +11808,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         if (!tx || tx.type !== 'transfer' || !accountFilter || accountFilter === 'all') return null;
         if (accountFilter.startsWith('acc:')) {
           const aid = accountFilter.slice(4);
-          const isFrom = tx.accountId === aid;
-          const isTo = tx.toAccountId === aid;
+          const accObj = getAccount(aid);
+          const subIds = accObj && Array.isArray(accObj.subaccounts) ? new Set(accObj.subaccounts.map(s => s.id)) : null;
+          const isFrom = tx.accountId === aid || Boolean(subIds && tx.subaccountId && subIds.has(tx.subaccountId));
+          const isTo = tx.toAccountId === aid || Boolean(subIds && tx.toSubaccountId && subIds.has(tx.toSubaccountId));
           if (isFrom && !isTo) return 'out';
           if (isTo && !isFrom) return 'in';
           return null;
@@ -11886,8 +11899,27 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       function renderTransactions(container) {
         const years = getAvailableYears({ includeAdjacent: false, extraYear: ui.txYear !== 'all' ? ui.txYear : '' });
         const pendingAll = getPendingTransactions();
+        const parseFilterAmount = (raw) => {
+          const s = String(raw == null ? '' : raw).trim().replace(/[€\s]/g, '').replace(',', '.');
+          if (!s) return NaN;
+          const n = Number(s);
+          return Number.isFinite(n) ? Math.abs(n) : NaN;
+        };
         const computeTxFiltered = () => {
           const q = ui.txSearch.trim().toLowerCase();
+          const amtEqVal = ui.txAmountMode === 'eq' ? parseFilterAmount(ui.txAmountMin) : NaN;
+          const amtMinVal = ui.txAmountMode === 'between' ? parseFilterAmount(ui.txAmountMin) : NaN;
+          const amtMaxVal = ui.txAmountMode === 'between' ? parseFilterAmount(ui.txAmountMax) : NaN;
+          let accFilterSubIds = null;
+          let accFilterAid = '';
+          if (ui.txAccountFilter.startsWith('acc:')) {
+            accFilterAid = ui.txAccountFilter.slice(4);
+            const accObj = getAccount(accFilterAid);
+            if (accObj && Array.isArray(accObj.subaccounts)) {
+              accFilterSubIds = new Set(accObj.subaccounts.map(s => s.id));
+            }
+          }
+
           const filtered = data.transactions
             .filter(tx => {
               if (ui.txStatusFilter === 'pending' && !isPendingTx(tx)) return false;
@@ -11898,8 +11930,12 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
               if (ui.txAccountFilter !== 'all') {
                 if (ui.txAccountFilter.startsWith('acc:')) {
-                  const aid = ui.txAccountFilter.slice(4);
-                  const match = tx.accountId === aid || (tx.type === 'transfer' && tx.toAccountId === aid);
+                  const match = tx.accountId === accFilterAid ||
+                                (accFilterSubIds && tx.subaccountId && accFilterSubIds.has(tx.subaccountId)) ||
+                                (tx.type === 'transfer' && (
+                                  tx.toAccountId === accFilterAid ||
+                                  (accFilterSubIds && tx.toSubaccountId && accFilterSubIds.has(tx.toSubaccountId))
+                                ));
                   if (!match) return false;
                 } else if (ui.txAccountFilter.startsWith('sub:')) {
                   const [, aid, sid] = ui.txAccountFilter.split(':');
@@ -11921,6 +11957,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 }
               }
 
+              if (ui.txAmountMode === 'eq' && Number.isFinite(amtEqVal)) {
+                const a = Math.abs(Number(tx.amount) || 0);
+                if (Math.abs(a - amtEqVal) >= 0.005) return false;
+              } else if (ui.txAmountMode === 'between') {
+                const a = Math.abs(Number(tx.amount) || 0);
+                if (Number.isFinite(amtMinVal) && a < amtMinVal - 0.0001) return false;
+                if (Number.isFinite(amtMaxVal) && a > amtMaxVal + 0.0001) return false;
+              }
+
               if (q) {
                 const hay = [
                   tx.description,
@@ -11936,10 +11981,33 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               return true;
             })
             .sort((a, b) => {
-              if (ui.txStatusFilter === 'all') {
-                const pa = isPendingTx(a) ? 0 : 1;
-                const pb = isPendingTx(b) ? 0 : 1;
-                if (pa !== pb) return pa - pb;
+              const sortMode = ui.txSort || 'date_desc';
+              if (sortMode === 'date_desc') {
+                if (ui.txStatusFilter === 'all') {
+                  const pa = isPendingTx(a) ? 0 : 1;
+                  const pb = isPendingTx(b) ? 0 : 1;
+                  if (pa !== pb) return pa - pb;
+                }
+                return (b.date || '').localeCompare(a.date || '');
+              }
+              if (sortMode === 'date_asc') {
+                return (a.date || '').localeCompare(b.date || '');
+              }
+              if (sortMode === 'amount_asc') {
+                const diff = (Number(a.amount) || 0) - (Number(b.amount) || 0);
+                return diff !== 0 ? diff : (b.date || '').localeCompare(a.date || '');
+              }
+              if (sortMode === 'amount_desc') {
+                const diff = (Number(b.amount) || 0) - (Number(a.amount) || 0);
+                return diff !== 0 ? diff : (b.date || '').localeCompare(a.date || '');
+              }
+              if (sortMode === 'desc_asc') {
+                const cmp = String(a.description || '').localeCompare(String(b.description || ''), 'it', { sensitivity: 'base' });
+                return cmp !== 0 ? cmp : (b.date || '').localeCompare(a.date || '');
+              }
+              if (sortMode === 'desc_desc') {
+                const cmp = String(b.description || '').localeCompare(String(a.description || ''), 'it', { sensitivity: 'base' });
+                return cmp !== 0 ? cmp : (b.date || '').localeCompare(a.date || '');
               }
               return (b.date || '').localeCompare(a.date || '');
             });
@@ -11978,6 +12046,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           ui.txType !== 'all',
           ui.txAccountFilter !== 'all',
           ui.txCategoryFilter !== 'all',
+          ui.txAmountMode !== 'all',
         ].filter(Boolean).length;
 
         const accountFilterOptions = () => {
@@ -12067,6 +12136,30 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 </select>
                 <select id="f-account" class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm">${accountFilterOptions()}</select>
                 <select id="f-category" class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm">${categoryFilterOptions()}</select>
+                <select id="f-amt-mode" aria-label="Filtro importo" class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm">
+                  <option value="all" ${ui.txAmountMode === 'all' ? 'selected' : ''}>Tutti gli importi</option>
+                  <option value="eq" ${ui.txAmountMode === 'eq' ? 'selected' : ''}>Importo uguale a (=)</option>
+                  <option value="between" ${ui.txAmountMode === 'between' ? 'selected' : ''}>Importo tra due valori</option>
+                </select>
+                ${ui.txAmountMode === 'eq' ? `
+                  <input id="f-amt-min" type="text" inputmode="decimal" value="${esc(ui.txAmountMin)}" placeholder="Importo € (es. 25,00)"
+                    class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm" />
+                ` : ui.txAmountMode === 'between' ? `
+                  <div class="grid grid-cols-2 gap-2">
+                    <input id="f-amt-min" type="text" inputmode="decimal" value="${esc(ui.txAmountMin)}" placeholder="Da €"
+                      class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm" />
+                    <input id="f-amt-max" type="text" inputmode="decimal" value="${esc(ui.txAmountMax)}" placeholder="A €"
+                      class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm" />
+                  </div>
+                ` : ''}
+                <select id="f-sort" aria-label="Ordina movimenti" class="input-field rounded-lg px-3 py-2 text-xs sm:text-sm">
+                  <option value="date_desc" ${ui.txSort === 'date_desc' ? 'selected' : ''}>Ordina: Data (più recenti)</option>
+                  <option value="date_asc" ${ui.txSort === 'date_asc' ? 'selected' : ''}>Ordina: Data (crescente ↑)</option>
+                  <option value="amount_asc" ${ui.txSort === 'amount_asc' ? 'selected' : ''}>Ordina: Importo (crescente ↑)</option>
+                  <option value="amount_desc" ${ui.txSort === 'amount_desc' ? 'selected' : ''}>Ordina: Importo (decrescente ↓)</option>
+                  <option value="desc_asc" ${ui.txSort === 'desc_asc' ? 'selected' : ''}>Ordina: Descrizione (A → Z)</option>
+                  <option value="desc_desc" ${ui.txSort === 'desc_desc' ? 'selected' : ''}>Ordina: Descrizione (Z → A)</option>
+                </select>
               </div>
 
               <div id="tx-filter-reset-bar" class="hidden flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--card-border)] text-xs">
@@ -12085,7 +12178,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const resetBar = container.querySelector('#tx-filter-reset-bar');
           const countLabel = container.querySelector('#tx-filter-count-label');
           if (resetBar && countLabel) {
-            const hasAny = activeFilterCount > 0 || Boolean(ui.txSearch.trim()) || ui.txStatusFilter !== 'all';
+            const hasAny = activeFilterCount > 0 || Boolean(ui.txSearch.trim()) || ui.txStatusFilter !== 'all' || ui.txSort !== 'date_desc';
             resetBar.classList.toggle('hidden', !hasAny);
             resetBar.classList.toggle('flex', hasAny);
             countLabel.textContent = `${hideNums ? '••' : filtered.length} ${filtered.length === 1 ? 'movimento trovato' : 'movimenti trovati'}`;
@@ -12283,8 +12376,40 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         container.querySelector('#f-type')?.addEventListener('change', (e) => { ui.txType = e.target.value; render(); });
         container.querySelector('#f-account')?.addEventListener('change', (e) => { ui.txAccountFilter = e.target.value; render(); });
         container.querySelector('#f-category')?.addEventListener('change', (e) => { ui.txCategoryFilter = e.target.value; render(); });
+        container.querySelector('#f-amt-mode')?.addEventListener('change', (e) => {
+          ui.txAmountMode = e.target.value;
+          if (ui.txAmountMode === 'all') {
+            ui.txAmountMin = '';
+            ui.txAmountMax = '';
+          } else if (ui.txAmountMode === 'eq') {
+            ui.txAmountMax = '';
+          }
+          render();
+        });
+        container.querySelector('#f-amt-min')?.addEventListener('input', (e) => {
+          ui.txAmountMin = e.target.value;
+          renderTxResultsArea();
+        });
+        container.querySelector('#f-amt-max')?.addEventListener('input', (e) => {
+          ui.txAmountMax = e.target.value;
+          renderTxResultsArea();
+        });
+        container.querySelector('#f-sort')?.addEventListener('change', (e) => {
+          ui.txSort = e.target.value;
+          renderTxResultsArea();
+        });
         container.querySelector('#f-reset')?.addEventListener('click', () => {
-          ui.txSearch = ''; ui.txStatusFilter = 'all'; ui.txType = 'all'; ui.txAccountFilter = 'all'; ui.txCategoryFilter = 'all'; ui.txMonth = 'all'; render();
+          ui.txSearch = '';
+          ui.txStatusFilter = 'all';
+          ui.txType = 'all';
+          ui.txAccountFilter = 'all';
+          ui.txCategoryFilter = 'all';
+          ui.txMonth = 'all';
+          ui.txAmountMode = 'all';
+          ui.txAmountMin = '';
+          ui.txAmountMax = '';
+          ui.txSort = 'date_desc';
+          render();
         });
       }
 
