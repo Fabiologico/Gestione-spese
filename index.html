@@ -1800,8 +1800,8 @@ notify pgrst, 'reload schema';`;
         supported: false,
         apkVersionCode: 56,
         apkVersionName: '1.23.0',
-        activeVersionCode: 65,
-        activeVersionName: '1.24.4',
+        activeVersionCode: 66,
+        activeVersionName: '1.25.0',
         isOtaActive: false,
         autoUpdate: true,
         status: 'idle',
@@ -5108,7 +5108,18 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         exportMonthNum: 'all', // 'all' | '01'..'12'
         exportFromDate: '',
         exportToDate: '',
-        netWorthRange: 'all', // '1m' | '3m' | '6m' | '1y' | 'all'
+        netWorthRange: 'all', // '1m' | '3m' | '6m' | '1y' | 'all' | 'ym'
+        nwYear: currentMonthKey().slice(0, 4),
+        nwMonth: currentMonthKey().slice(5, 7), // 'all' | '01'..'12'
+        compareEnabled: false,
+        compareYear: (() => {
+          const [y, m] = currentMonthKey().split('-').map(Number);
+          return String(m === 1 ? y - 1 : y);
+        })(),
+        compareMonth: (() => {
+          const [, m] = currentMonthKey().split('-').map(Number);
+          return String(m === 1 ? 12 : m - 1).padStart(2, '0');
+        })(), // 'all' | '01'..'12'
         expandedOverviewCat: null,
         expandedAccounts: new Set(data.accounts.map(a => a.id)),
 
@@ -5275,7 +5286,28 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return `${d} ${mon}`;
       };
 
-      function computeNetWorthSeries(range = 'all', maxDateISO = null) {
+      function getYearMonthBounds(yearStr, monthStr) {
+        const y = String(yearStr || currentMonthKey().slice(0, 4)).trim();
+        const m = String(monthStr || 'all').trim();
+        if (!m || m === 'all') {
+          return {
+            startISO: `${y}-01-01`,
+            endISO: `${y}-12-31`,
+            label: `Anno ${y}`,
+            isFullYear: true,
+          };
+        }
+        const mIdx = Math.max(1, Math.min(12, parseInt(m, 10) || 1));
+        const mPad = String(mIdx).padStart(2, '0');
+        return {
+          startISO: `${y}-${mPad}-01`,
+          endISO: endOfMonthISO(`${y}-${mPad}`),
+          label: `${MONTHS_IT[mIdx - 1]} ${y}`,
+          isFullYear: false,
+        };
+      }
+
+      function computeNetWorthSeries(range = 'all', maxDateISO = null, customBounds = null) {
         const DAY_MS = 86400000;
         const parseUTC = (iso) => {
           const [y, m, d] = String(iso || '').split('-').map(Number);
@@ -5286,6 +5318,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const dt = new Date(ms);
           return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
         };
+
+        const hasCustom = Boolean(customBounds && customBounds.startISO && customBounds.endISO);
+        const effectiveMaxDate = hasCustom ? customBounds.endISO : maxDateISO;
 
         const accIds = new Set();
         const subIds = new Set();
@@ -5310,7 +5345,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         for (const tx of data.transactions || []) {
           if (isPendingTx(tx)) continue;
           const iso = typeof tx.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(tx.date) ? tx.date : '';
-          if (maxDateISO && iso && iso > maxDateISO) continue;
+          if (effectiveMaxDate && iso && iso > effectiveMaxDate) continue;
           const amt = Number(tx.amount) || 0;
           let netDelta = 0;
           if (tx.type === 'income') {
@@ -5333,7 +5368,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const today = todayISO();
         const latestTxDate = sortedDates.length > 0 ? sortedDates[sortedDates.length - 1] : '';
         let endISO;
-        if (maxDateISO) {
+        if (hasCustom) {
+          endISO = customBounds.endISO;
+        } else if (maxDateISO) {
           endISO = maxDateISO < today
             ? maxDateISO
             : (latestTxDate && latestTxDate > today ? latestTxDate : today);
@@ -5343,17 +5380,30 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const endMs = parseUTC(endISO);
 
         let startMs;
-        if (range === '1m') startMs = endMs - 30 * DAY_MS;
-        else if (range === '3m') startMs = endMs - 90 * DAY_MS;
-        else if (range === '6m') startMs = endMs - 180 * DAY_MS;
-        else if (range === '1y') startMs = endMs - 365 * DAY_MS;
-        else {
+        let filterStartISO = null;
+        if (hasCustom) {
+          startMs = parseUTC(customBounds.startISO);
+          filterStartISO = customBounds.startISO;
+        } else if (range === '1m') {
+          startMs = endMs - 30 * DAY_MS;
+          filterStartISO = toISO(startMs);
+        } else if (range === '3m') {
+          startMs = endMs - 90 * DAY_MS;
+          filterStartISO = toISO(startMs);
+        } else if (range === '6m') {
+          startMs = endMs - 180 * DAY_MS;
+          filterStartISO = toISO(startMs);
+        } else if (range === '1y') {
+          startMs = endMs - 365 * DAY_MS;
+          filterStartISO = toISO(startMs);
+        } else {
           if (sortedDates.length > 0) {
             const firstMs = parseUTC(sortedDates[0]) - DAY_MS;
             startMs = Math.min(firstMs, endMs - 7 * DAY_MS);
           } else {
             startMs = endMs - 30 * DAY_MS;
           }
+          filterStartISO = null;
         }
 
         const spanDays = Math.max(1, Math.round((endMs - startMs) / DAY_MS));
@@ -5390,6 +5440,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         return {
           range,
+          startISO: filterStartISO,
+          endISO,
+          displayStartISO: toISO(startMs),
           points,
           spanDays,
           minValue,
@@ -10889,14 +10942,27 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       // =========================================================================
       // View 1: Panoramica (Overview + Budget Alert Summary)
       // =========================================================================
-      function renderNetWorthChartSection(series, { hideNumbers = false } = {}) {
+      function renderNetWorthChartSection(series, {
+        hideNumbers = false,
+        periodALabel = '',
+        compareEnabled = false,
+        compareSeries = null,
+        compareLabel = '',
+        availableYears = [],
+      } = {}) {
         const pts = series.points || [];
         const N = pts.length;
+        const ptsB = compareEnabled && compareSeries ? (compareSeries.points || []) : [];
+        const NB = ptsB.length;
         const W = 1000;
         const H = 300;
 
         let yMin = series.minValue;
         let yMax = series.maxValue;
+        if (compareEnabled && compareSeries && NB > 0) {
+          yMin = Math.min(yMin, compareSeries.minValue);
+          yMax = Math.max(yMax, compareSeries.maxValue);
+        }
         if (Math.abs(yMax - yMin) < 1) {
           const pad = Math.max(Math.abs(yMax) * 0.1, 100);
           yMin -= pad;
@@ -10914,8 +10980,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           return { x, y, xPct: N > 1 ? (i / (N - 1)) * 100 : 100, yPct: ((yMax - p.value) / ySpan) * 100, date: p.date, value: p.value };
         });
 
+        const coordsB = ptsB.map((p, i) => {
+          const x = NB > 1 ? (i / (NB - 1)) * W : W;
+          const y = ((yMax - p.value) / ySpan) * H;
+          return { x, y, xPct: NB > 1 ? (i / (NB - 1)) * 100 : 100, yPct: ((yMax - p.value) / ySpan) * 100, date: p.date, value: p.value };
+        });
+
         const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
         const areaPath = coords.length > 0 ? `${linePath} L${W},${H} L0,${H} Z` : '';
+        const linePathB = coordsB.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
 
         const yTicks = [
           yMax,
@@ -10931,6 +11004,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           : Array.from(new Set([0, Math.round((N - 1) / 3), Math.round(((N - 1) * 2) / 3), N - 1]));
 
         const lastPt = coords[coords.length - 1] || { xPct: 100, yPct: 50, date: todayISO(), value: 0 };
+        const lastPtB = coordsB[coordsB.length - 1] || null;
         const deltaColor = hideNumbers ? 'var(--muted-foreground)' : (series.delta > 0 ? 'var(--success)' : series.delta < 0 ? 'var(--error)' : 'var(--muted-foreground)');
         const deltaSign = series.delta > 0 ? '+' : '';
         const deltaPctStr = series.deltaPct !== null
@@ -10939,34 +11013,114 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const valDisplay = hideNumbers ? '•••• €' : fmtCurrency(lastPt.value);
         const deltaDisplay = hideNumbers ? '•••• € (••%)' : `${deltaSign}${fmtCurrency(series.delta)}${deltaPctStr}`;
 
+        let valDisplayB = '';
+        let deltaDisplayB = '';
+        let deltaColorB = 'var(--muted-foreground)';
+        if (compareEnabled && compareSeries && lastPtB) {
+          deltaColorB = hideNumbers ? 'var(--muted-foreground)' : (compareSeries.delta > 0 ? 'var(--success)' : compareSeries.delta < 0 ? 'var(--error)' : 'var(--muted-foreground)');
+          const dSignB = compareSeries.delta > 0 ? '+' : '';
+          const dPctB = compareSeries.deltaPct !== null
+            ? ` (${compareSeries.delta > 0 ? '+' : ''}${fmtNumber(compareSeries.deltaPct, 1)}%)`
+            : '';
+          valDisplayB = hideNumbers ? '•••• €' : fmtCurrency(lastPtB.value);
+          deltaDisplayB = hideNumbers ? '•••• € (••%)' : `${dSignB}${fmtCurrency(compareSeries.delta)}${dPctB}`;
+        }
+
         const ranges = [
           { id: '1m', label: '1M' },
           { id: '3m', label: '3M' },
           { id: '6m', label: '6M' },
           { id: '1y', label: '1A' },
           { id: 'all', label: 'Tutto' },
+          { id: 'ym', label: 'Anno/Mese' },
         ];
 
         const html = `
           <section class="surface-card rounded-xl p-4 sm:p-5">
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3 border-b border-[var(--card-border)]">
               <div class="min-w-0">
-                <h2 class="text-sm sm:text-base font-semibold">Andamento patrimonio</h2>
+                <div class="flex items-center gap-2 flex-wrap">
+                  <h2 class="text-sm sm:text-base font-semibold">Andamento patrimonio</h2>
+                  ${periodALabel ? `<span class="text-xs px-2 py-0.5 rounded-md surface-subtle text-[var(--muted-foreground)]">${esc(periodALabel)}</span>` : ''}
+                </div>
                 <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                  ${compareEnabled ? `<span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(--primary);"></span>` : ''}
                   <span id="nw-readout-date" class="text-[var(--muted-foreground)]">Al ${esc(fmtDate(lastPt.date))}</span>
                   <span id="nw-readout-val" class="font-semibold">${valDisplay}</span>
                   <span id="nw-readout-delta" class="font-medium" style="color: ${deltaColor};">${deltaDisplay}</span>
                 </div>
+                ${compareEnabled && lastPtB ? `
+                  <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                    <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(--warning);"></span>
+                    <span id="nw-readout-b-date" class="text-[var(--muted-foreground)]">Al ${esc(fmtDate(lastPtB.date))} (${esc(compareLabel)})</span>
+                    <span id="nw-readout-b-val" class="font-semibold">${valDisplayB}</span>
+                    <span id="nw-readout-b-delta" class="font-medium" style="color: ${deltaColorB};">${deltaDisplayB}</span>
+                  </div>
+                ` : ''}
               </div>
-              <div class="inline-flex rounded-lg p-0.5 surface-subtle self-start sm:self-auto shrink-0">
-                ${ranges.map(r => `
-                  <button type="button" data-nw-range="${r.id}"
-                    class="pill-btn px-2.5 py-1 rounded-md text-xs cursor-pointer ${series.range === r.id ? 'active' : ''}">
-                    ${r.label}
-                  </button>
-                `).join('')}
+              <div class="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
+                <div class="inline-flex rounded-lg p-0.5 surface-subtle overflow-x-auto max-w-full">
+                  ${ranges.map(r => `
+                    <button type="button" data-nw-range="${r.id}"
+                      class="pill-btn px-2.5 py-1 rounded-md text-xs cursor-pointer whitespace-nowrap ${series.range === r.id ? 'active' : ''}">
+                      ${r.label}
+                    </button>
+                  `).join('')}
+                </div>
+                <button type="button" id="ov-toggle-compare"
+                  class="${compareEnabled ? 'btn-primary' : 'btn-secondary'} px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap"
+                  title="Confronta questo periodo con un altro mese o anno nei grafici">
+                  ${compareEnabled ? 'Confronto attivo' : 'Confronta'}
+                </button>
               </div>
             </div>
+
+            ${series.range === 'ym' || compareEnabled ? `
+              <div class="pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+                ${series.range === 'ym' ? `
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="inline-flex items-center gap-1.5 font-medium text-[var(--muted-foreground)]">
+                      <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(--primary);"></span>
+                      <span>${compareEnabled ? 'Periodo A:' : 'Periodo:'}</span>
+                    </span>
+                    <select id="nw-year" aria-label="Anno periodo" class="input-field rounded-lg px-2.5 py-1 text-xs">
+                      ${availableYears.map(y => `<option value="${esc(y)}" ${y === ui.nwYear ? 'selected' : ''}>${esc(y)}</option>`).join('')}
+                    </select>
+                    <select id="nw-month" aria-label="Mese periodo" class="input-field rounded-lg px-2.5 py-1 text-xs">
+                      <option value="all" ${ui.nwMonth === 'all' ? 'selected' : ''}>Tutto l'anno</option>
+                      ${MONTHS_IT.map((mName, idx) => {
+                        const val = String(idx + 1).padStart(2, '0');
+                        return `<option value="${val}" ${val === ui.nwMonth ? 'selected' : ''}>${esc(mName)}</option>`;
+                      }).join('')}
+                    </select>
+                  </div>
+                ` : `
+                  <div class="inline-flex items-center gap-1.5 font-medium text-[var(--muted-foreground)]">
+                    <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(--primary);"></span>
+                    <span>Periodo A: <strong class="text-[var(--foreground)]">${esc(periodALabel)}</strong></span>
+                  </div>
+                `}
+
+                ${compareEnabled ? `
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="inline-flex items-center gap-1.5 font-medium text-[var(--muted-foreground)]">
+                      <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(--warning);"></span>
+                      <span>Confronta con (B):</span>
+                    </span>
+                    <select id="ov-cmp-year" aria-label="Anno confronto" class="input-field rounded-lg px-2.5 py-1 text-xs">
+                      ${availableYears.map(y => `<option value="${esc(y)}" ${y === ui.compareYear ? 'selected' : ''}>${esc(y)}</option>`).join('')}
+                    </select>
+                    <select id="ov-cmp-month" aria-label="Mese confronto" class="input-field rounded-lg px-2.5 py-1 text-xs">
+                      <option value="all" ${ui.compareMonth === 'all' ? 'selected' : ''}>Tutto l'anno</option>
+                      ${MONTHS_IT.map((mName, idx) => {
+                        const val = String(idx + 1).padStart(2, '0');
+                        return `<option value="${val}" ${val === ui.compareMonth ? 'selected' : ''}>${esc(mName)}</option>`;
+                      }).join('')}
+                    </select>
+                  </div>
+                ` : ''}
+              </div>
+            ` : ''}
 
             <div class="pt-4">
               <div class="flex items-stretch gap-2">
@@ -10991,8 +11145,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                       <line x1="0" y1="${((H * 2) / 3).toFixed(1)}" x2="${W}" y2="${((H * 2) / 3).toFixed(1)}" stroke="var(--card-border)" stroke-width="1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />
                       <line x1="0" y1="${H - 1}" x2="${W}" y2="${H - 1}" stroke="var(--card-border)" stroke-width="1" vector-effect="non-scaling-stroke" />
                       ${zeroY !== null ? `<line x1="0" y1="${zeroY.toFixed(1)}" x2="${W}" y2="${zeroY.toFixed(1)}" stroke="var(--muted-foreground)" stroke-width="1" stroke-dasharray="3 3" opacity="0.55" vector-effect="non-scaling-stroke" />` : ''}
-                      <!-- Area & Line -->
+                      <!-- Area & Line A -->
                       <path d="${areaPath}" fill="url(#nw-area-grad)" />
+                      ${compareEnabled && linePathB ? `<path d="${linePathB}" fill="none" stroke="var(--warning)" stroke-width="2.2" stroke-dasharray="6 4" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round" />` : ''}
                       <path d="${linePath}" fill="none" stroke="var(--primary)" stroke-width="2.4" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round" />
                     </svg>
 
@@ -11000,28 +11155,44 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                     <div id="nw-crosshair" class="pointer-events-none hidden"
                       style="position: absolute; top: 0; bottom: 0; left: ${lastPt.xPct.toFixed(2)}%; width: 1px; border-left: 1px dashed var(--primary); opacity: 0.75;"></div>
 
-                    <!-- Active / Latest Point Dot -->
+                    <!-- Active / Latest Point Dot A -->
                     <div id="nw-active-dot" class="pointer-events-none rounded-full"
                       style="position: absolute; left: ${lastPt.xPct.toFixed(2)}%; top: ${lastPt.yPct.toFixed(2)}%; width: 10px; height: 10px; transform: translate(-50%, -50%); background-color: var(--primary); border: 2px solid var(--card); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 28%, transparent);"></div>
+
+                    ${compareEnabled && lastPtB ? `
+                      <!-- Active / Latest Point Dot B -->
+                      <div id="nw-active-dot-b" class="pointer-events-none rounded-full"
+                        style="position: absolute; left: ${lastPtB.xPct.toFixed(2)}%; top: ${lastPtB.yPct.toFixed(2)}%; width: 10px; height: 10px; transform: translate(-50%, -50%); background-color: var(--warning); border: 2px solid var(--card); box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning) 28%, transparent);"></div>
+                    ` : ''}
                   </div>
 
                   <!-- X-Axis Date Labels -->
                   <div class="mt-2 flex items-center justify-between text-xs text-[var(--muted-foreground)] tabular-nums select-none">
-                    ${xTickIndices.map(idx => `<span>${esc(fmtShortDateIT(pts[idx].date, includeYear))}</span>`).join('')}
+                    ${compareEnabled
+                      ? `<span>Inizio periodo</span><span>33%</span><span>66%</span><span>Fine periodo</span>`
+                      : xTickIndices.map(idx => `<span>${esc(fmtShortDateIT(pts[idx].date, includeYear))}</span>`).join('')}
                   </div>
                 </div>
               </div>
 
               <!-- Footer Min / Max -->
               <div class="mt-3 pt-2.5 border-t border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)] tabular-nums">
-                <span>Min periodo: <strong class="font-medium text-[var(--foreground)]">${hideNumbers ? '•••• €' : fmtCurrency(series.minValue)}</strong></span>
-                <span>Max periodo: <strong class="font-medium text-[var(--foreground)]">${hideNumbers ? '•••• €' : fmtCurrency(series.maxValue)}</strong></span>
+                <span>Min ${compareEnabled ? 'A' : 'periodo'}: <strong class="font-medium text-[var(--foreground)]">${hideNumbers ? '•••• €' : fmtCurrency(series.minValue)}</strong>${compareEnabled && compareSeries ? ` · Min B: <strong class="font-medium text-[var(--foreground)]">${hideNumbers ? '•••• €' : fmtCurrency(compareSeries.minValue)}</strong>` : ''}</span>
+                <span>Max ${compareEnabled ? 'A' : 'periodo'}: <strong class="font-medium text-[var(--foreground)]">${hideNumbers ? '•••• €' : fmtCurrency(series.maxValue)}</strong>${compareEnabled && compareSeries ? ` · Max B: <strong class="font-medium text-[var(--foreground)]">${hideNumbers ? '•••• €' : fmtCurrency(compareSeries.maxValue)}</strong>` : ''}</span>
               </div>
             </div>
           </section>
         `;
 
-        return { html, coords, startValue: series.startValue, hideNumbers };
+        return {
+          html,
+          coords,
+          startValue: series.startValue,
+          coordsB,
+          startValueB: compareSeries ? compareSeries.startValue : 0,
+          compareLabel,
+          hideNumbers,
+        };
       }
 
       function attachNetWorthChartInteractions(container, chartData) {
@@ -11030,48 +11201,101 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             const nextRange = btn.getAttribute('data-nw-range');
             if (nextRange && nextRange !== ui.netWorthRange) {
               ui.netWorthRange = nextRange;
+              if (nextRange === 'ym' && !ui.nwYear) {
+                const [y, m] = String(ui.selectedMonth || currentMonthKey()).split('-');
+                ui.nwYear = y;
+                ui.nwMonth = m;
+              }
+              ui.expandedOverviewCat = null;
               render();
             }
           });
         });
 
+        container.querySelector('#nw-year')?.addEventListener('change', (e) => {
+          ui.nwYear = e.target.value;
+          ui.netWorthRange = 'ym';
+          ui.expandedOverviewCat = null;
+          render();
+        });
+        container.querySelector('#nw-month')?.addEventListener('change', (e) => {
+          ui.nwMonth = e.target.value;
+          ui.netWorthRange = 'ym';
+          ui.expandedOverviewCat = null;
+          render();
+        });
+        container.querySelector('#ov-toggle-compare')?.addEventListener('click', () => {
+          ui.compareEnabled = !ui.compareEnabled;
+          render();
+        });
+        container.querySelector('#ov-cmp-year')?.addEventListener('change', (e) => {
+          ui.compareYear = e.target.value;
+          render();
+        });
+        container.querySelector('#ov-cmp-month')?.addEventListener('change', (e) => {
+          ui.compareMonth = e.target.value;
+          render();
+        });
+
         const plotEl = container.querySelector('#nw-plot-area');
         const dotEl = container.querySelector('#nw-active-dot');
+        const dotElB = container.querySelector('#nw-active-dot-b');
         const crossEl = container.querySelector('#nw-crosshair');
         const dateEl = container.querySelector('#nw-readout-date');
         const valEl = container.querySelector('#nw-readout-val');
         const deltaEl = container.querySelector('#nw-readout-delta');
+        const dateElB = container.querySelector('#nw-readout-b-date');
+        const valElB = container.querySelector('#nw-readout-b-val');
+        const deltaElB = container.querySelector('#nw-readout-b-delta');
         const coords = chartData?.coords || [];
+        const coordsB = chartData?.coordsB || [];
         if (!plotEl || !dotEl || !crossEl || coords.length === 0) return;
 
         const startVal = Number(chartData.startValue) || 0;
+        const startValB = Number(chartData.startValueB) || 0;
+        const cmpLabel = chartData.compareLabel || '';
         const hideNums = Boolean(chartData.hideNumbers);
-        const applyPoint = (idx, showCrosshair) => {
+
+        const updateReadout = (pt, sVal, dEl, vEl, dlEl, showCrosshair, suffixLabel = '') => {
+          if (!pt) return;
+          if (dEl) dEl.textContent = (showCrosshair ? fmtDate(pt.date) : `Al ${fmtDate(pt.date)}`) + (suffixLabel ? ` (${suffixLabel})` : '');
+          if (hideNums) {
+            if (vEl) vEl.textContent = '•••• €';
+            if (dlEl) {
+              dlEl.style.color = 'var(--muted-foreground)';
+              dlEl.textContent = '•••• € (••%)';
+            }
+            return;
+          }
+          const d = Math.round((pt.value - sVal) * 100) / 100;
+          const dPct = Math.abs(sVal) >= 0.01 ? (d / Math.abs(sVal)) * 100 : null;
+          const sign = d > 0 ? '+' : '';
+          const color = d > 0 ? 'var(--success)' : d < 0 ? 'var(--error)' : 'var(--muted-foreground)';
+          if (vEl) vEl.textContent = fmtCurrency(pt.value);
+          if (dlEl) {
+            dlEl.style.color = color;
+            dlEl.textContent = `${sign}${fmtCurrency(d)}${dPct !== null ? ` (${sign}${fmtNumber(dPct, 1)}%)` : ''}`;
+          }
+        };
+
+        const applyRatio = (ratio, showCrosshair) => {
+          const idx = Math.round(ratio * (coords.length - 1));
           const pt = coords[Math.max(0, Math.min(coords.length - 1, idx))];
           if (!pt) return;
           dotEl.style.left = `${pt.xPct.toFixed(2)}%`;
           dotEl.style.top = `${pt.yPct.toFixed(2)}%`;
           crossEl.style.left = `${pt.xPct.toFixed(2)}%`;
           crossEl.classList.toggle('hidden', !showCrosshair);
+          updateReadout(pt, startVal, dateEl, valEl, deltaEl, showCrosshair, '');
 
-          if (dateEl) dateEl.textContent = showCrosshair ? fmtDate(pt.date) : `Al ${fmtDate(pt.date)}`;
-          if (hideNums) {
-            if (valEl) valEl.textContent = '•••• €';
-            if (deltaEl) {
-              deltaEl.style.color = 'var(--muted-foreground)';
-              deltaEl.textContent = '•••• € (••%)';
+          if (dotElB && coordsB.length > 0) {
+            const idxB = Math.round(ratio * (coordsB.length - 1));
+            const ptB = coordsB[Math.max(0, Math.min(coordsB.length - 1, idxB))];
+            if (ptB) {
+              dotElB.style.left = `${ptB.xPct.toFixed(2)}%`;
+              dotElB.style.top = `${ptB.yPct.toFixed(2)}%`;
+              updateReadout(ptB, startValB, dateElB, valElB, deltaElB, showCrosshair, cmpLabel);
             }
-            return;
-          }
-
-          const d = Math.round((pt.value - startVal) * 100) / 100;
-          const dPct = Math.abs(startVal) >= 0.01 ? (d / Math.abs(startVal)) * 100 : null;
-          const sign = d > 0 ? '+' : '';
-          const color = d > 0 ? 'var(--success)' : d < 0 ? 'var(--error)' : 'var(--muted-foreground)';
-          if (valEl) valEl.textContent = fmtCurrency(pt.value);
-          if (deltaEl) {
-            deltaEl.style.color = color;
-            deltaEl.textContent = `${sign}${fmtCurrency(d)}${dPct !== null ? ` (${sign}${fmtNumber(dPct, 1)}%)` : ''}`;
           }
         };
 
@@ -11079,8 +11303,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const rect = plotEl.getBoundingClientRect();
           if (!rect.width) return;
           const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-          const idx = Math.round(ratio * (coords.length - 1));
-          applyPoint(idx, true);
+          applyRatio(ratio, true);
         };
 
         let pointerActive = false;
@@ -11095,7 +11318,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         });
         const resetToLatest = () => {
           pointerActive = false;
-          applyPoint(coords.length - 1, false);
+          applyRatio(1, false);
         };
         plotEl.addEventListener('pointerup', resetToLatest);
         plotEl.addEventListener('pointercancel', resetToLatest);
@@ -11115,10 +11338,45 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const selMonthIdx = Math.max(1, Math.min(12, parseInt(selMonthRaw, 10) || 1));
         const selMonthPadded = String(selMonthIdx).padStart(2, '0');
         const ovYears = getAvailableYears({ includeAdjacent: true, extraYear: selYearStr });
+        if (ui.nwYear && !ovYears.includes(ui.nwYear)) ovYears.push(ui.nwYear);
+        if (ui.compareYear && !ovYears.includes(ui.compareYear)) ovYears.push(ui.compareYear);
+        ovYears.sort((a, b) => b.localeCompare(a));
+
         const budgetReport = computeBudgetReport(ui.selectedMonth);
         const pendingTxs = getPendingTransactions();
-        const netWorthSeries = computeNetWorthSeries(ui.netWorthRange, periodEndISO);
-        const netWorthChart = renderNetWorthChartSection(netWorthSeries, { hideNumbers: hideNums });
+
+        let netWorthSeries;
+        let chartPeriodLabel = '';
+        if (ui.netWorthRange === 'ym') {
+          const ymBounds = getYearMonthBounds(ui.nwYear || selYearStr, ui.nwMonth || 'all');
+          netWorthSeries = computeNetWorthSeries('ym', null, ymBounds);
+          chartPeriodLabel = ymBounds.label;
+        } else {
+          netWorthSeries = computeNetWorthSeries(ui.netWorthRange, periodEndISO);
+          if (ui.netWorthRange === 'all') {
+            chartPeriodLabel = ui.overviewAllTime ? 'Tutto' : `Fino al ${fmtDate(netWorthSeries.endISO)}`;
+          } else {
+            chartPeriodLabel = `${fmtDate(netWorthSeries.startISO)} – ${fmtDate(netWorthSeries.endISO)}`;
+          }
+        }
+
+        let compareSeries = null;
+        let compareBounds = null;
+        let compareLabel = '';
+        if (ui.compareEnabled) {
+          compareBounds = getYearMonthBounds(ui.compareYear || selYearStr, ui.compareMonth || 'all');
+          compareSeries = computeNetWorthSeries('ym', null, compareBounds);
+          compareLabel = compareBounds.label;
+        }
+
+        const netWorthChart = renderNetWorthChartSection(netWorthSeries, {
+          hideNumbers: hideNums,
+          periodALabel: chartPeriodLabel,
+          compareEnabled: ui.compareEnabled,
+          compareSeries,
+          compareLabel,
+          availableYears: ovYears,
+        });
 
         const periodTxs = (ui.overviewAllTime
           ? data.transactions
@@ -11129,8 +11387,6 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         let totalExpense = 0;
         let incomeCount = 0;
         let expenseCount = 0;
-
-        const catMap = new Map();
         for (const tx of periodTxs) {
           const amt = Number(tx.amount) || 0;
           if (tx.type === 'income') {
@@ -11139,13 +11395,31 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           } else if (tx.type === 'expense') {
             totalExpense += amt;
             expenseCount++;
+          }
+        }
+        const periodNet = totalIncome - totalExpense;
+
+        const filterPostedByBounds = (startISO, endISO) => data.transactions.filter(tx => {
+          if (isPendingTx(tx)) return false;
+          const d = tx.date || '';
+          if (startISO && (!d || d < startISO)) return false;
+          if (endISO && (!d || d > endISO)) return false;
+          return true;
+        });
+
+        const computeExpenseBreakdown = (txList) => {
+          let expTotal = 0;
+          const map = new Map();
+          for (const tx of txList) {
+            if (tx.type !== 'expense') continue;
+            expTotal += Number(tx.amount) || 0;
             const seenCats = new Set();
             for (const slice of getTransactionCategorySlices(tx)) {
               const sAmt = Number(slice.amount) || 0;
               const cid = slice.categoryId || '__none__';
-              if (!catMap.has(cid)) {
+              if (!map.has(cid)) {
                 const c = getCategory(cid);
-                catMap.set(cid, {
+                map.set(cid, {
                   id: cid,
                   name: c ? c.name : 'Senza categoria',
                   color: c ? c.color : '--muted-foreground',
@@ -11154,7 +11428,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                   subs: new Map(),
                 });
               }
-              const entry = catMap.get(cid);
+              const entry = map.get(cid);
               entry.total += sAmt;
               if (!seenCats.has(cid)) {
                 entry.count++;
@@ -11169,28 +11443,93 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               subEntry.count++;
             }
           }
-        }
+          return {
+            total: expTotal,
+            map,
+            list: Array.from(map.values()).sort((a, b) => b.total - a.total),
+          };
+        };
 
-        const catBreakdown = Array.from(catMap.values()).sort((a, b) => b.total - a.total);
-        const periodNet = totalIncome - totalExpense;
+        const chartTxsA = filterPostedByBounds(
+          netWorthSeries.startISO,
+          ui.netWorthRange === 'all' && ui.overviewAllTime ? null : netWorthSeries.endISO
+        );
+        const breakdownA = computeExpenseBreakdown(chartTxsA);
+        const catBreakdown = breakdownA.list;
+        const chartExpenseTotal = breakdownA.total;
 
-        const donutSize = 152;
-        const radius = 56;
-        const circumference = 2 * Math.PI * radius;
-        let offset = 0;
-        const donutSegments = catBreakdown.map(item => {
-          const pct = totalExpense > 0 ? item.total / totalExpense : 0;
-          const dash = pct * circumference;
-          const seg = `
-            <circle cx="${donutSize / 2}" cy="${donutSize / 2}" r="${radius}"
-              fill="none" stroke="var(${item.color})" stroke-width="18"
-              stroke-dasharray="${dash.toFixed(2)} ${circumference.toFixed(2)}"
-              stroke-dashoffset="${(-offset).toFixed(2)}"
-              transform="rotate(-90 ${donutSize / 2} ${donutSize / 2})" />
+        const breakdownB = ui.compareEnabled && compareBounds
+          ? computeExpenseBreakdown(filterPostedByBounds(compareBounds.startISO, compareBounds.endISO))
+          : null;
+
+        const buildDonutSvg = (list, totalVal, size = 152, radius = 56, strokeWidth = 18) => {
+          const circumference = 2 * Math.PI * radius;
+          let offset = 0;
+          const segments = list.map(item => {
+            const pct = totalVal > 0 ? item.total / totalVal : 0;
+            const dash = pct * circumference;
+            const seg = `
+              <circle cx="${size / 2}" cy="${size / 2}" r="${radius}"
+                fill="none" stroke="var(${item.color})" stroke-width="${strokeWidth}"
+                stroke-dasharray="${dash.toFixed(2)} ${circumference.toFixed(2)}"
+                stroke-dashoffset="${(-offset).toFixed(2)}"
+                transform="rotate(-90 ${size / 2} ${size / 2})" />
+            `;
+            offset += dash;
+            return seg;
+          }).join('');
+          return `
+            <svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="Distribuzione spese per categoria">
+              <circle cx="${size / 2}" cy="${size / 2}" r="${radius}" fill="none" stroke="var(--border)" stroke-width="${strokeWidth}" opacity="0.45" />
+              ${segments}
+            </svg>
           `;
-          offset += dash;
-          return seg;
-        }).join('');
+        };
+
+        const mergedCompareCats = (() => {
+          if (!ui.compareEnabled || !breakdownB) return [];
+          const allIds = new Set([...breakdownA.map.keys(), ...breakdownB.map.keys()]);
+          const rows = [];
+          for (const cid of allIds) {
+            const a = breakdownA.map.get(cid);
+            const b = breakdownB.map.get(cid);
+            const base = a || b;
+            const totalA = a ? a.total : 0;
+            const totalB = b ? b.total : 0;
+            const allSubIds = new Set([
+              ...(a ? a.subs.keys() : []),
+              ...(b ? b.subs.keys() : []),
+            ]);
+            const subs = [];
+            for (const scid of allSubIds) {
+              const sa = a?.subs.get(scid);
+              const sb = b?.subs.get(scid);
+              const sBase = sa || sb;
+              subs.push({
+                id: scid,
+                name: sBase.name,
+                totalA: sa ? sa.total : 0,
+                totalB: sb ? sb.total : 0,
+                countA: sa ? sa.count : 0,
+                countB: sb ? sb.count : 0,
+              });
+            }
+            subs.sort((x, y) => Math.max(y.totalA, y.totalB) - Math.max(x.totalA, x.totalB));
+            rows.push({
+              id: cid,
+              name: base.name,
+              color: base.color,
+              totalA,
+              totalB,
+              countA: a ? a.count : 0,
+              countB: b ? b.count : 0,
+              diff: Math.round((totalA - totalB) * 100) / 100,
+              subs,
+            });
+          }
+          rows.sort((x, y) => Math.max(y.totalA, y.totalB) - Math.max(x.totalA, x.totalB));
+          return rows;
+        })();
 
         const recentTxs = [...periodTxs].sort((a, b) => (b.date || '').localeCompare(a.date || '')).slice(0, 6);
 
@@ -11367,34 +11706,154 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               <!-- Spending Breakdown -->
               <section class="surface-card rounded-xl p-4 sm:p-5 lg:col-span-7">
                 <div class="flex items-center justify-between gap-2 pb-3 border-b border-[var(--card-border)]">
-                  <div>
-                    <h2 class="text-sm sm:text-base font-semibold">Spese per categoria e sottocategoria</h2>
-                    <p class="text-xs text-[var(--muted-foreground)] mt-0.5">Clicca su una categoria per espandere le sottocategorie</p>
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <h2 class="text-sm sm:text-base font-semibold">Spese per categoria e sottocategoria</h2>
+                      <span class="text-xs px-2 py-0.5 rounded-md surface-subtle text-[var(--muted-foreground)]">
+                        ${esc(chartPeriodLabel)}${ui.compareEnabled ? ` vs ${esc(compareLabel)}` : ''}
+                      </span>
+                    </div>
+                    <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+                      ${ui.compareEnabled
+                        ? 'Confronto sincronizzato con il grafico Andamento patrimonio · clicca una categoria per le sottocategorie'
+                        : 'Sincronizzato con il periodo dell\'andamento patrimonio · clicca per espandere'}
+                    </p>
                   </div>
                   <button type="button" data-goto-settings="categories" class="btn-ghost text-xs px-2.5 py-1 rounded-md cursor-pointer shrink-0">Modifica</button>
                 </div>
 
-                ${catBreakdown.length === 0 ? `
+                ${ui.compareEnabled && breakdownB ? (() => {
+                  const totalDiff = Math.round((chartExpenseTotal - breakdownB.total) * 100) / 100;
+                  const totalDiffPct = breakdownB.total >= 0.01 ? ((totalDiff / breakdownB.total) * 100) : null;
+                  const totalDiffColor = hideNums ? 'var(--muted-foreground)' : (totalDiff > 0 ? 'var(--error)' : totalDiff < 0 ? 'var(--success)' : 'var(--muted-foreground)');
+                  const maxCatVal = Math.max(1, ...mergedCompareCats.map(c => Math.max(c.totalA, c.totalB)));
+                  return mergedCompareCats.length === 0 ? `
+                    <div class="py-10 text-center text-sm text-[var(--muted-foreground)]">Nessuna spesa registrata nei due periodi selezionati.</div>
+                  ` : `
+                    <div class="pt-4 space-y-4">
+                      <!-- Side-by-side Donuts -->
+                      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div class="rounded-xl border border-[var(--card-border)] p-3 flex flex-col items-center gap-2 bg-[var(--content)]">
+                          <div class="flex items-center gap-1.5 text-xs font-medium">
+                            <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(--primary);"></span>
+                            <span class="truncate">A: ${esc(chartPeriodLabel)}</span>
+                          </div>
+                          <div class="relative flex items-center justify-center">
+                            ${buildDonutSvg(catBreakdown, chartExpenseTotal, 134, 49, 16)}
+                            <div class="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none px-3">
+                              <span class="text-xs text-[var(--muted-foreground)]">Totale A</span>
+                              <span class="text-xs sm:text-sm font-semibold tabular-nums">${mCur(chartExpenseTotal)}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div class="rounded-xl border border-[var(--card-border)] p-3 flex flex-col items-center gap-2 bg-[var(--content)]">
+                          <div class="flex items-center gap-1.5 text-xs font-medium">
+                            <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(--warning);"></span>
+                            <span class="truncate">B: ${esc(compareLabel)}</span>
+                          </div>
+                          <div class="relative flex items-center justify-center">
+                            ${buildDonutSvg(breakdownB.list, breakdownB.total, 134, 49, 16)}
+                            <div class="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none px-3">
+                              <span class="text-xs text-[var(--muted-foreground)]">Totale B</span>
+                              <span class="text-xs sm:text-sm font-semibold tabular-nums">${mCur(breakdownB.total)}</span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <!-- Summary Diff Bar -->
+                      <div class="rounded-lg px-3 py-2 surface-subtle flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+                        <span class="text-[var(--muted-foreground)]">Differenza spese (A vs B):</span>
+                        <span class="font-semibold" style="color: ${totalDiffColor};">
+                          ${hideNums ? '•••• € (••%)' : `${totalDiff > 0 ? '+' : ''}${fmtCurrency(totalDiff)}${totalDiffPct !== null ? ` (${totalDiff > 0 ? '+' : ''}${fmtNumber(totalDiffPct, 1)}%)` : ''}`}
+                        </span>
+                      </div>
+
+                      <!-- Merged Categories Comparison -->
+                      <div class="space-y-2">
+                        ${mergedCompareCats.map(cat => {
+                          const isExpanded = ui.expandedOverviewCat === cat.id;
+                          const wA = Math.round((cat.totalA / maxCatVal) * 100);
+                          const wB = Math.round((cat.totalB / maxCatVal) * 100);
+                          const dColor = hideNums ? 'var(--muted-foreground)' : (cat.diff > 0 ? 'var(--error)' : cat.diff < 0 ? 'var(--success)' : 'var(--muted-foreground)');
+                          return `
+                            <div class="rounded-lg border border-[var(--card-border)] overflow-hidden">
+                              <button type="button" data-toggle-ov-cat="${esc(cat.id)}" class="w-full text-left px-3 py-2.5 hover:bg-[var(--content)] transition-colors cursor-pointer">
+                                <div class="flex items-center justify-between gap-2 text-xs sm:text-sm">
+                                  <div class="flex items-center gap-2 min-w-0">
+                                    <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(${cat.color});"></span>
+                                    <span class="font-medium truncate">${esc(cat.name)}</span>
+                                  </div>
+                                  <div class="flex items-center gap-2 shrink-0 tabular-nums">
+                                    <span class="text-xs font-medium" style="color: ${dColor};">${hideNums ? '•••• €' : `${cat.diff > 0 ? '+' : ''}${fmtCurrency(cat.diff)}`}</span>
+                                    <svg class="w-3.5 h-3.5 text-[var(--muted-foreground)] transition-transform ${isExpanded ? 'rotate-180' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+                                  </div>
+                                </div>
+                                <div class="mt-2 space-y-1 text-xs tabular-nums">
+                                  <div class="flex items-center gap-2">
+                                    <span class="text-[var(--muted-foreground)] shrink-0" style="min-width: 14px;">A</span>
+                                    <div class="flex-1 h-1.5 rounded-full overflow-hidden" style="background-color: var(--secondary);">
+                                      <div class="h-full rounded-full" style="width: ${wA}%; background-color: var(${cat.color});"></div>
+                                    </div>
+                                    <span class="font-semibold shrink-0">${mCur(cat.totalA)}</span>
+                                  </div>
+                                  <div class="flex items-center gap-2">
+                                    <span class="text-[var(--muted-foreground)] shrink-0" style="min-width: 14px;">B</span>
+                                    <div class="flex-1 h-1.5 rounded-full overflow-hidden" style="background-color: var(--secondary);">
+                                      <div class="h-full rounded-full" style="width: ${wB}%; background-color: var(--warning); opacity: 0.78;"></div>
+                                    </div>
+                                    <span class="text-[var(--muted-foreground)] font-medium shrink-0">${mCur(cat.totalB)}</span>
+                                  </div>
+                                </div>
+                              </button>
+
+                              ${isExpanded ? `
+                                <div class="px-3 pb-2.5 pt-1 border-t border-[var(--card-border)] bg-[var(--content)] space-y-1.5">
+                                  ${cat.subs.map(sc => {
+                                    const sDiff = Math.round((sc.totalA - sc.totalB) * 100) / 100;
+                                    const sdColor = hideNums ? 'var(--muted-foreground)' : (sDiff > 0 ? 'var(--error)' : sDiff < 0 ? 'var(--success)' : 'var(--muted-foreground)');
+                                    return `
+                                      <div class="flex flex-wrap items-center justify-between gap-2 text-xs py-1 pl-3 border-l-2" style="border-color: var(${cat.color});">
+                                        <button type="button" data-filter-cat="${esc(cat.id)}" data-filter-scat="${esc(sc.id)}"
+                                          class="text-left hover:underline truncate cursor-pointer">
+                                          ${esc(sc.name)}
+                                        </button>
+                                        <div class="flex items-center gap-2 tabular-nums shrink-0">
+                                          <span>A: <strong>${mCur(sc.totalA)}</strong></span>
+                                          <span class="text-[var(--muted-foreground)]">B: ${mCur(sc.totalB)}</span>
+                                          <span class="font-medium" style="color: ${sdColor};">${hideNums ? '••' : `${sDiff > 0 ? '+' : ''}${fmtCurrency(sDiff)}`}</span>
+                                        </div>
+                                      </div>
+                                    `;
+                                  }).join('')}
+                                </div>
+                              ` : ''}
+                            </div>
+                          `;
+                        }).join('')}
+                      </div>
+                    </div>
+                  `;
+                })() : catBreakdown.length === 0 ? `
                   <div class="py-10 text-center text-sm text-[var(--muted-foreground)]">Nessuna spesa registrata in questo periodo.</div>
                 ` : `
                   <div class="pt-4 flex flex-col sm:flex-row items-center sm:items-start gap-5">
                     <div class="relative shrink-0 flex items-center justify-center">
-                      <svg width="${donutSize}" height="${donutSize}" viewBox="0 0 ${donutSize} ${donutSize}" role="img" aria-label="Distribuzione spese per categoria">
-                        <circle cx="${donutSize / 2}" cy="${donutSize / 2}" r="${radius}" fill="none" stroke="var(--border)" stroke-width="18" opacity="0.45" />
-                        ${donutSegments}
-                      </svg>
+                      ${buildDonutSvg(catBreakdown, chartExpenseTotal, 152, 56, 18)}
                       <div class="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none px-4">
                         <span class="text-xs text-[var(--muted-foreground)]">Totale</span>
-                        <span class="text-sm font-semibold tabular-nums">${mCur(totalExpense)}</span>
+                        <span class="text-sm font-semibold tabular-nums">${mCur(chartExpenseTotal)}</span>
                       </div>
                     </div>
 
                     <div class="flex-1 w-full min-w-0 space-y-2">
                       ${catBreakdown.map(cat => {
-                        const pct = totalExpense > 0 ? Math.round((cat.total / totalExpense) * 100) : 0;
+                        const pct = chartExpenseTotal > 0 ? Math.round((cat.total / chartExpenseTotal) * 100) : 0;
                         const isExpanded = ui.expandedOverviewCat === cat.id;
                         const subs = Array.from(cat.subs.values()).sort((a, b) => b.total - a.total);
-                        const catBud = !ui.overviewAllTime ? getBudgetFor(cat.id, null) : null;
+                        const isSingleMonth = (!ui.overviewAllTime && ui.netWorthRange === 'all') || (ui.netWorthRange === 'ym' && ui.nwMonth !== 'all');
+                        const catBud = isSingleMonth ? getBudgetFor(cat.id, null) : null;
                         return `
                           <div class="rounded-lg border border-[var(--card-border)] overflow-hidden">
                             <button type="button" data-toggle-ov-cat="${esc(cat.id)}" class="w-full text-left px-3 py-2.5 hover:bg-[var(--content)] transition-colors cursor-pointer">
@@ -11470,28 +11929,46 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           render();
         });
 
+        const syncChartToSelectedMonth = () => {
+          const [y, m] = String(ui.selectedMonth || currentMonthKey()).split('-');
+          ui.nwYear = y;
+          ui.nwMonth = m;
+          ui.netWorthRange = 'ym';
+        };
         container.querySelector('#ov-prev-month')?.addEventListener('click', () => {
           ui.selectedMonth = shiftMonthKey(ui.selectedMonth, -1);
+          syncChartToSelectedMonth();
           ui.expandedOverviewCat = null;
           render();
         });
         container.querySelector('#ov-next-month')?.addEventListener('click', () => {
           ui.selectedMonth = shiftMonthKey(ui.selectedMonth, 1);
+          syncChartToSelectedMonth();
           ui.expandedOverviewCat = null;
           render();
         });
         container.querySelector('#ov-year')?.addEventListener('change', (e) => {
           ui.selectedMonth = `${e.target.value}-${selMonthPadded}`;
+          syncChartToSelectedMonth();
           ui.expandedOverviewCat = null;
           render();
         });
         container.querySelector('#ov-month')?.addEventListener('change', (e) => {
           ui.selectedMonth = `${selYearStr}-${e.target.value}`;
+          syncChartToSelectedMonth();
           ui.expandedOverviewCat = null;
           render();
         });
-        container.querySelector('#ov-mode-month')?.addEventListener('click', () => { ui.overviewAllTime = false; render(); });
-        container.querySelector('#ov-mode-all')?.addEventListener('click', () => { ui.overviewAllTime = true; render(); });
+        container.querySelector('#ov-mode-month')?.addEventListener('click', () => {
+          ui.overviewAllTime = false;
+          syncChartToSelectedMonth();
+          render();
+        });
+        container.querySelector('#ov-mode-all')?.addEventListener('click', () => {
+          ui.overviewAllTime = true;
+          ui.netWorthRange = 'all';
+          render();
+        });
         container.querySelector('#ov-goto-accounts')?.addEventListener('click', () => { ui.view = 'accounts'; render(); });
         container.querySelector('#ov-goto-budgets')?.addEventListener('click', () => { ui.view = 'budgets'; render(); });
         container.querySelector('#ov-update-action')?.addEventListener('click', () => {
