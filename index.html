@@ -420,6 +420,32 @@ svg { display: block; vertical-align: middle; }
       background-color: var(--content);
       border: 1px solid var(--card-border);
     }
+    .accounts-masonry {
+      column-count: 1;
+      column-gap: 1rem;
+    }
+    @media (min-width: 768px) {
+      .accounts-masonry {
+        column-count: 2;
+      }
+    }
+    @media (min-width: 1100px) {
+      .accounts-masonry {
+        column-count: 3;
+      }
+    }
+    .accounts-masonry-item {
+      break-inside: avoid;
+      -webkit-column-break-inside: avoid;
+      page-break-inside: avoid;
+      margin-bottom: 1rem;
+      display: inline-block;
+      width: 100%;
+    }
+    .web-drop-target {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
     .input-field {
       background-color: var(--background);
       color: var(--foreground);
@@ -1774,8 +1800,8 @@ notify pgrst, 'reload schema';`;
         supported: false,
         apkVersionCode: 56,
         apkVersionName: '1.23.0',
-        activeVersionCode: 61,
-        activeVersionName: '1.24.0',
+        activeVersionCode: 62,
+        activeVersionName: '1.24.1',
         isOtaActive: false,
         autoUpdate: true,
         status: 'idle',
@@ -11533,31 +11559,36 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       function renderAccountsPage(container) {
         const balances = computeBalances();
         const hideNums = isPrivacyMasked();
+        const isWebReorder = !window.AndroidBridge;
 
         container.innerHTML = `
           <div class="space-y-4 fade-in">
             <!-- Net Worth Summary Card -->
-            <div class="surface-card rounded-xl p-4 sm:p-5 flex items-center justify-between gap-3">
-              <div class="text-xs sm:text-sm text-[var(--muted-foreground)] font-medium">Patrimonio totale</div>
+            <div class="surface-card rounded-xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div class="text-xs sm:text-sm text-[var(--muted-foreground)] font-medium">Patrimonio totale</div>
+                ${isWebReorder && data.accounts.length > 1 ? `<div class="text-xs text-[var(--muted-foreground)] mt-0.5">Trascina i conti o i sottoconti per riordinarli</div>` : ''}
+              </div>
               <div class="text-xl sm:text-2xl font-semibold tracking-tight tabular-nums">${fmtCurrency(balances.netWorth)}</div>
             </div>
 
-            <!-- Account Balance Cards -->
+            <!-- Account Balance Cards (Balanced Masonry Columns on Desktop) -->
             ${data.accounts.length === 0 ? `
               <div class="surface-card rounded-xl p-10 text-center space-y-2">
                 <p class="text-sm text-[var(--muted-foreground)]">Nessun conto configurato. Crea i tuoi conti e sottoconti nelle Impostazioni.</p>
                 <button type="button" id="acc-empty-settings" class="btn-primary px-4 py-2 rounded-lg text-xs font-medium cursor-pointer">Apri Impostazioni</button>
               </div>
             ` : `
-              <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+              <div id="accounts-masonry-grid" class="accounts-masonry">
                 ${data.accounts.map(acc => {
                   const total = balances.accountTotals.get(acc.id) || 0;
                   const subs = acc.subaccounts || [];
                   return `
-                    <section class="surface-card rounded-xl overflow-hidden">
+                    <section data-web-acc-id="${esc(acc.id)}" ${isWebReorder ? 'draggable="true"' : ''} class="accounts-masonry-item surface-card rounded-xl overflow-hidden">
                       <!-- Parent Account Header -->
-                      <div class="px-4 py-3.5 flex items-center justify-between gap-3 border-b border-[var(--card-border)]">
-                        <div class="flex items-center gap-2.5 min-w-0">
+                      <div class="px-4 py-3.5 flex items-center justify-between gap-3 border-b border-[var(--card-border)]" style="${isWebReorder ? 'cursor: grab;' : ''}">
+                        <div class="flex items-center gap-2 min-w-0">
+                          ${isWebReorder ? `<span class="drag-grip p-0.5 shrink-0" title="Trascina per spostare questo conto">${GRIP_ICON}</span>` : ''}
                           <span class="w-3 h-3 rounded-full shrink-0" style="background-color: var(${acc.color});"></span>
                           <h3 class="text-sm sm:text-base font-semibold truncate">${esc(acc.name)}</h3>
                         </div>
@@ -11574,8 +11605,11 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                           ${subs.map(sub => {
                             const subBal = balances.subTotals.get(sub.id) || 0;
                             return `
-                              <div class="surface-card rounded-lg px-3 py-2.5 flex items-center justify-between gap-2.5 border-l-2" style="border-left-color: var(${acc.color});">
+                              <div data-web-sub-acc="${esc(acc.id)}" data-web-sub-id="${esc(sub.id)}" ${isWebReorder ? 'draggable="true"' : ''}
+                                class="surface-card rounded-lg px-3 py-2 flex items-center justify-between gap-2.5 border-l-2"
+                                style="border-left-color: var(${acc.color});${isWebReorder ? ' cursor: grab;' : ''}">
                                 <div class="flex items-center gap-2 min-w-0 flex-1">
+                                  ${isWebReorder ? `<span class="drag-grip shrink-0" title="Trascina per riordinare sottoconto">${GRIP_ICON}</span>` : ''}
                                   <button type="button" data-acc-filter="sub:${esc(acc.id)}:${esc(sub.id)}"
                                     class="text-sm font-medium hover:underline truncate text-left block max-w-full cursor-pointer">
                                     ${esc(sub.name)}
@@ -11598,6 +11632,98 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             `}
           </div>
         `;
+
+        if (isWebReorder) {
+          let dragKind = null; // 'acc' | 'sub'
+          let dragAccId = null;
+          let dragSubId = null;
+
+          container.querySelectorAll('[data-web-acc-id]').forEach(card => {
+            const accId = card.getAttribute('data-web-acc-id');
+            card.addEventListener('dragstart', (e) => {
+              if (dragKind === 'sub') return;
+              dragKind = 'acc';
+              dragAccId = accId;
+              card.style.opacity = '0.45';
+              try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', 'acc:' + accId); } catch (_) {}
+            });
+            card.addEventListener('dragend', () => {
+              card.style.opacity = '';
+              container.querySelectorAll('.web-drop-target').forEach(el => el.classList.remove('web-drop-target'));
+              dragKind = null; dragAccId = null; dragSubId = null;
+            });
+            card.addEventListener('dragover', (e) => {
+              if (dragKind !== 'acc' || dragAccId === accId) return;
+              e.preventDefault();
+              try { e.dataTransfer.dropEffect = 'move'; } catch (_) {}
+              card.classList.add('web-drop-target');
+            });
+            card.addEventListener('dragleave', () => {
+              card.classList.remove('web-drop-target');
+            });
+            card.addEventListener('drop', (e) => {
+              if (dragKind !== 'acc' || !dragAccId || dragAccId === accId) return;
+              e.preventDefault();
+              card.classList.remove('web-drop-target');
+              const fromIdx = data.accounts.findIndex(a => a.id === dragAccId);
+              const toIdx = data.accounts.findIndex(a => a.id === accId);
+              if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+              const [moved] = data.accounts.splice(fromIdx, 1);
+              data.accounts.splice(toIdx, 0, moved);
+              const ts = nowISO();
+              for (const a of data.accounts) a.updatedAt = ts;
+              persistData();
+              render();
+              showToast('Ordine conti aggiornato');
+            });
+          });
+
+          container.querySelectorAll('[data-web-sub-id]').forEach(row => {
+            const parentAccId = row.getAttribute('data-web-sub-acc');
+            const subId = row.getAttribute('data-web-sub-id');
+            row.addEventListener('dragstart', (e) => {
+              e.stopPropagation();
+              dragKind = 'sub';
+              dragAccId = parentAccId;
+              dragSubId = subId;
+              row.style.opacity = '0.45';
+              try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', 'sub:' + subId); } catch (_) {}
+            });
+            row.addEventListener('dragend', () => {
+              row.style.opacity = '';
+              container.querySelectorAll('.web-drop-target').forEach(el => el.classList.remove('web-drop-target'));
+              dragKind = null; dragAccId = null; dragSubId = null;
+            });
+            row.addEventListener('dragover', (e) => {
+              if (dragKind !== 'sub' || dragAccId !== parentAccId || dragSubId === subId) return;
+              e.preventDefault();
+              e.stopPropagation();
+              try { e.dataTransfer.dropEffect = 'move'; } catch (_) {}
+              row.classList.add('web-drop-target');
+            });
+            row.addEventListener('dragleave', () => {
+              row.classList.remove('web-drop-target');
+            });
+            row.addEventListener('drop', (e) => {
+              if (dragKind !== 'sub' || dragAccId !== parentAccId || !dragSubId || dragSubId === subId) return;
+              e.preventDefault();
+              e.stopPropagation();
+              row.classList.remove('web-drop-target');
+              const acc = getAccount(parentAccId);
+              if (!acc || !Array.isArray(acc.subaccounts)) return;
+              const fromIdx = acc.subaccounts.findIndex(s => s.id === dragSubId);
+              const toIdx = acc.subaccounts.findIndex(s => s.id === subId);
+              if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+              const [moved] = acc.subaccounts.splice(fromIdx, 1);
+              acc.subaccounts.splice(toIdx, 0, moved);
+              const ts = nowISO();
+              for (const s of acc.subaccounts) s.updatedAt = ts;
+              persistData();
+              render();
+              showToast('Ordine sottoconti aggiornato');
+            });
+          });
+        }
 
         container.querySelector('#acc-new-transfer')?.addEventListener('click', () => openTransactionModal(null, 'transfer'));
         container.querySelector('#acc-goto-structure')?.addEventListener('click', () => {
