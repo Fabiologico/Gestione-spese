@@ -1643,7 +1643,7 @@ notify pgrst, 'reload schema';`;
           return out;
         });
         const validFreqs = new Set(['once', 'daily', 'weekly', 'biweekly', 'monthly', 'bimonthly', 'quarterly', 'semiannual', 'yearly']);
-        const validSpreadModes = new Set(['none', 'monthly_workdays', 'monthly_alldays', 'yearly_monthly_day']);
+        const validSpreadModes = new Set(['none', 'monthly_workdays', 'monthly_alldays', 'yearly_monthly_day', 'yearly_alldays', 'yearly_workdays']);
         const scheduled = (raw.scheduled || []).map(r => {
           const spreadMode = validSpreadModes.has(r.spreadMode) ? r.spreadMode : 'none';
           const parsedDay = parseInt(r.spreadDayOfMonth, 10);
@@ -1800,8 +1800,8 @@ notify pgrst, 'reload schema';`;
         supported: false,
         apkVersionCode: 56,
         apkVersionName: '1.23.0',
-        activeVersionCode: 63,
-        activeVersionName: '1.24.2',
+        activeVersionCode: 64,
+        activeVersionName: '1.24.3',
         isOtaActive: false,
         autoUpdate: true,
         status: 'idle',
@@ -12325,16 +12325,20 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         { value: 'monthly_workdays', label: 'Importo mensile spalmato sui giorni lavorativi (Lun–Ven)' },
         { value: 'monthly_alldays', label: 'Importo mensile spalmato su tutti i giorni del mese' },
         { value: 'yearly_monthly_day', label: 'Importo annuo spalmato in 12 rate mensili (giorno fisso)' },
+        { value: 'yearly_alldays', label: 'Importo annuo spalmato su tutti i giorni dell\'anno (365/366 gg)' },
+        { value: 'yearly_workdays', label: 'Importo annuo spalmato sui giorni lavorativi dell\'anno (Lun–Ven)' },
       ];
 
       function getSpreadModeLabel(rec) {
         const mode = rec?.spreadMode || 'none';
-        if (mode === 'monthly_workdays') return 'Spalmato · Giorni lavorativi (Lun–Ven)';
+        if (mode === 'monthly_workdays') return 'Spalmato · Giorni lavorativi mese (Lun–Ven)';
         if (mode === 'monthly_alldays') return 'Spalmato · Tutti i giorni del mese';
         if (mode === 'yearly_monthly_day') {
           const day = rec?.spreadDayOfMonth || parseInt(String(rec?.nextDate || '').split('-')[2], 10) || 1;
           return `Spalmato · 12 rate/anno (giorno ${day})`;
         }
+        if (mode === 'yearly_alldays') return 'Spalmato · Tutti i giorni dell\'anno';
+        if (mode === 'yearly_workdays') return 'Spalmato · Giorni lavorativi anno (Lun–Ven)';
         return '';
       }
 
@@ -12352,9 +12356,25 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return out;
       }
 
+      function getYearSpreadDates(yearVal, spreadMode) {
+        const y = parseInt(String(yearVal || currentMonthKey().slice(0, 4)), 10);
+        if (!y) return [];
+        const out = [];
+        for (let m = 1; m <= 12; m++) {
+          const maxDay = new Date(y, m, 0).getDate();
+          const ym = `${y}-${String(m).padStart(2, '0')}`;
+          for (let d = 1; d <= maxDay; d++) {
+            const dow = new Date(y, m - 1, d).getDay();
+            if (spreadMode === 'yearly_workdays' && (dow === 0 || dow === 6)) continue;
+            out.push(`${ym}-${String(d).padStart(2, '0')}`);
+          }
+        }
+        return out;
+      }
+
       function snapToValidSpreadDate(isoDate, spreadMode, spreadDayOfMonth = null) {
         let cur = String(isoDate || todayISO());
-        if (spreadMode === 'monthly_workdays') {
+        if (spreadMode === 'monthly_workdays' || spreadMode === 'yearly_workdays') {
           for (let i = 0; i < 4; i++) {
             const [y, m, d] = cur.split('-').map(Number);
             const dow = new Date(y, (m || 1) - 1, d || 1).getDay();
@@ -12384,6 +12404,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const isLast = dates.length > 0 && occurrenceDate === dates[dates.length - 1];
           return (baseCents + (isLast ? remCents : 0)) / 100;
         }
+        if (mode === 'yearly_alldays' || mode === 'yearly_workdays') {
+          const yStr = String(occurrenceDate || todayISO()).slice(0, 4);
+          const dates = getYearSpreadDates(yStr, mode);
+          const n = Math.max(1, dates.length);
+          const baseCents = Math.floor(totalCents / n);
+          const remCents = totalCents - baseCents * n;
+          const isLast = dates.length > 0 && occurrenceDate === dates[dates.length - 1];
+          return (baseCents + (isLast ? remCents : 0)) / 100;
+        }
         if (mode === 'yearly_monthly_day') {
           const baseCents = Math.floor(totalCents / 12);
           const remCents = totalCents - baseCents * 12;
@@ -12395,10 +12424,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
       function computeNextScheduledDate(dateISO, frequency, rec = null) {
         const mode = rec?.spreadMode || 'none';
-        if (mode === 'monthly_workdays') {
-          return snapToValidSpreadDate(addDaysISO(dateISO, 1), 'monthly_workdays');
+        if (mode === 'monthly_workdays' || mode === 'yearly_workdays') {
+          return snapToValidSpreadDate(addDaysISO(dateISO, 1), mode);
         }
-        if (mode === 'monthly_alldays') {
+        if (mode === 'monthly_alldays' || mode === 'yearly_alldays') {
           return addDaysISO(dateISO, 1);
         }
         if (mode === 'yearly_monthly_day') {
@@ -12478,7 +12507,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         for (const rec of list) {
           if (!rec.active || !rec.nextDate) continue;
           // Guard against huge catch-up loops (higher cap for daily/workday spread rules)
-          const maxCatchUp = (rec.spreadMode === 'monthly_workdays' || rec.spreadMode === 'monthly_alldays') ? 40 : 12;
+          const isDailySpread = rec.spreadMode === 'monthly_workdays' || rec.spreadMode === 'monthly_alldays' || rec.spreadMode === 'yearly_alldays' || rec.spreadMode === 'yearly_workdays';
+          const maxCatchUp = isDailySpread ? 45 : 12;
           let safety = 0;
           while (rec.active && rec.nextDate && rec.nextDate <= today && safety < maxCatchUp) {
             if (rec.endDate && rec.nextDate > rec.endDate) {
@@ -12684,7 +12714,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         const amountLabelForSpread = (mode) => {
           if (mode === 'monthly_workdays' || mode === 'monthly_alldays') return 'Importo mensile totale (€)';
-          if (mode === 'yearly_monthly_day') return 'Importo annuo totale (€)';
+          if (mode === 'yearly_monthly_day' || mode === 'yearly_alldays' || mode === 'yearly_workdays') return 'Importo annuo totale (€)';
           return 'Importo (€)';
         };
 
@@ -12851,7 +12881,11 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 ? 'Inserisci l\'importo mensile totale: verrà diviso automaticamente per i giorni lavorativi (Lun–Ven) di ciascun mese.'
                 : mode === 'monthly_alldays'
                   ? 'Inserisci l\'importo mensile totale: verrà diviso equamente per tutti i giorni di calendario di ciascun mese.'
-                  : 'Inserisci l\'importo annuo totale: verrà diviso in 12 rate mensili uniformi nel giorno scelto.';
+                  : mode === 'yearly_alldays'
+                    ? 'Inserisci l\'importo annuo totale: verrà diviso equamente su tutti i 365/366 giorni dell\'anno.'
+                    : mode === 'yearly_workdays'
+                      ? 'Inserisci l\'importo annuo totale: verrà diviso equamente sui giorni lavorativi (Lun–Ven) di tutto l\'anno.'
+                      : 'Inserisci l\'importo annuo totale: verrà diviso in 12 rate mensili uniformi nel giorno scelto.';
               return;
             }
             if (mode === 'monthly_workdays' || mode === 'monthly_alldays') {
@@ -12859,6 +12893,11 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               const perDay = computeSpreadOccurrenceAmount({ amount: amt, spreadMode: mode }, dates[0] || refDate);
               const labelDays = mode === 'monthly_workdays' ? 'giorni lavorativi (Lun–Ven)' : 'giorni';
               spreadPreview.innerHTML = `<strong>Anteprima (${esc(mName)} ${esc(yStr)}):</strong> ${fmtCurrency(amt)} ÷ ${dates.length} ${labelDays} = <strong>${fmtCurrency(perDay)} / giorno</strong> (arrotondamento al centesimo sull'ultimo giorno del mese).`;
+            } else if (mode === 'yearly_alldays' || mode === 'yearly_workdays') {
+              const dates = getYearSpreadDates(yStr, mode);
+              const perDay = computeSpreadOccurrenceAmount({ amount: amt, spreadMode: mode }, dates[0] || refDate);
+              const labelDays = mode === 'yearly_workdays' ? 'giorni lavorativi (Lun–Ven)' : 'giorni';
+              spreadPreview.innerHTML = `<strong>Anteprima annuale (${esc(yStr)}):</strong> ${fmtCurrency(amt)} ÷ ${dates.length} ${labelDays} = <strong>${fmtCurrency(perDay)} / giorno</strong> (arrotondamento al centesimo sull'ultimo giorno dell'anno).`;
             } else if (mode === 'yearly_monthly_day') {
               const day = Math.max(1, Math.min(31, parseInt(inpSpreadDay.value, 10) || 1));
               const perMonth = computeSpreadOccurrenceAmount({ amount: amt, spreadMode: mode, spreadDayOfMonth: day }, `${yStr}-01-${String(day).padStart(2, '0')}`);
@@ -12872,8 +12911,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               const day = Math.max(1, Math.min(31, parseInt(inpSpreadDay.value, 10) || parseInt(inpNextDate.value.split('-')[2], 10) || 1));
               inpSpreadDay.value = String(day);
               inpNextDate.value = snapToValidSpreadDate(inpNextDate.value, 'yearly_monthly_day', day);
-            } else if (state.spreadMode === 'monthly_workdays' && inpNextDate.value) {
-              inpNextDate.value = snapToValidSpreadDate(inpNextDate.value, 'monthly_workdays');
+            } else if ((state.spreadMode === 'monthly_workdays' || state.spreadMode === 'yearly_workdays') && inpNextDate.value) {
+              inpNextDate.value = snapToValidSpreadDate(inpNextDate.value, state.spreadMode);
             }
             updateSpreadPreview();
           });
@@ -12944,10 +12983,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               : null;
             let nextDate = inpNextDate.value;
             if (!nextDate) return showError('Seleziona la prossima data di scadenza.');
-            if (spreadMode === 'monthly_workdays' || spreadMode === 'yearly_monthly_day') {
+            if (spreadMode === 'monthly_workdays' || spreadMode === 'yearly_workdays' || spreadMode === 'yearly_monthly_day') {
               nextDate = snapToValidSpreadDate(nextDate, spreadMode, spreadDayOfMonth);
             }
-            const effectiveFreq = spreadMode === 'monthly_workdays' || spreadMode === 'monthly_alldays'
+            const effectiveFreq = (spreadMode === 'monthly_workdays' || spreadMode === 'monthly_alldays' || spreadMode === 'yearly_alldays' || spreadMode === 'yearly_workdays')
               ? 'daily'
               : spreadMode === 'yearly_monthly_day'
                 ? 'monthly'
@@ -13030,7 +13069,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const isSpread = r.spreadMode && r.spreadMode !== 'none';
           const monthlyVal = r.spreadMode === 'monthly_workdays' || r.spreadMode === 'monthly_alldays'
             ? amt
-            : r.spreadMode === 'yearly_monthly_day'
+            : (r.spreadMode === 'yearly_monthly_day' || r.spreadMode === 'yearly_alldays' || r.spreadMode === 'yearly_workdays')
               ? amt / 12
               : amt * getFrequencyMeta(r.frequency).monthlyFactor;
           if (r.type === 'expense') monthlyExpenseEst += monthlyVal;
@@ -13152,7 +13191,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                   const isSpread = rec.spreadMode && rec.spreadMode !== 'none';
                   const freqLabel = isSpread ? getSpreadModeLabel(rec) : getFrequencyMeta(rec.frequency).label;
                   const occAmt = computeSpreadOccurrenceAmount(rec, rec.nextDate || todayISO());
-                  const spreadTotalSuffix = rec.spreadMode === 'yearly_monthly_day' ? '/anno' : '/mese';
+                  const spreadTotalSuffix = (rec.spreadMode === 'yearly_monthly_day' || rec.spreadMode === 'yearly_alldays' || rec.spreadMode === 'yearly_workdays') ? '/anno' : '/mese';
                   const subPath = isTransfer
                     ? `${formatAccountPath(rec.accountId, rec.subaccountId)} → ${formatAccountPath(rec.toAccountId, rec.toSubaccountId)}`
                     : `${formatCategoryPath(rec.categoryId, rec.subcategoryId)} · ${formatAccountPath(rec.accountId, rec.subaccountId)}`;
