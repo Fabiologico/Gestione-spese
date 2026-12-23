@@ -1800,8 +1800,8 @@ notify pgrst, 'reload schema';`;
         supported: false,
         apkVersionCode: 56,
         apkVersionName: '1.23.0',
-        activeVersionCode: 62,
-        activeVersionName: '1.24.1',
+        activeVersionCode: 63,
+        activeVersionName: '1.24.2',
         isOtaActive: false,
         autoUpdate: true,
         status: 'idle',
@@ -4329,12 +4329,30 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       }
 
       async function sbSelectAll(table, order = 'id.asc') {
-        const res = await sbFetch(`/rest/v1/${table}?select=*&order=${order}`);
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(formatSupabaseError(err, res, table, 'Errore lettura'));
+        const PAGE_SIZE = 1000;
+        const allRows = [];
+        let offset = 0;
+        while (true) {
+          const end = offset + PAGE_SIZE - 1;
+          const res = await sbFetch(`/rest/v1/${table}?select=*&order=${order}`, {
+            headers: {
+              Range: `${offset}-${end}`,
+              'Range-Unit': 'items',
+            },
+          });
+          if (res.status === 416) break;
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(formatSupabaseError(err, res, table, 'Errore lettura'));
+          }
+          const page = await res.json();
+          if (!Array.isArray(page) || page.length === 0) break;
+          allRows.push(...page);
+          if (page.length < PAGE_SIZE) break;
+          offset += page.length;
+          if (offset >= 50000) break;
         }
-        return res.json();
+        return allRows;
       }
 
       async function sbUpsert(table, rows) {
