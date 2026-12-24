@@ -1666,6 +1666,7 @@ notify pgrst, 'reload schema';`;
             endDate: r.endDate || '',
             active: r.active !== false,
             autoPost: Boolean(r.autoPost),
+            notifyOnDue: Boolean(r.notifyOnDue),
             lastRunDate: r.lastRunDate || '',
             note: String(r.note || '').trim(),
             updatedAt: r.updatedAt || ts,
@@ -1800,8 +1801,8 @@ notify pgrst, 'reload schema';`;
         supported: false,
         apkVersionCode: 56,
         apkVersionName: '1.23.0',
-        activeVersionCode: 69,
-        activeVersionName: '1.26.2',
+        activeVersionCode: 71,
+        activeVersionName: '1.26.4',
         isOtaActive: false,
         autoUpdate: true,
         status: 'idle',
@@ -4533,6 +4534,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             `last=${r.lastRunDate || ''}`,
             `spread=${r.spreadMode || 'none'}`,
             `sday=${r.spreadDayOfMonth || ''}`,
+            `notif=${r.notifyOnDue ? '1' : '0'}`,
           ].join(';');
           const tag = `[[PROGRAMMATO|${meta}]]`;
           return clean ? `${clean}\n${tag}` : tag;
@@ -4724,6 +4726,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             endDate: kv.end || '',
             active: kv.active !== '0',
             autoPost: kv.auto === '1',
+            notifyOnDue: kv.notif === '1',
             lastRunDate: kv.last || '',
           };
         }
@@ -4868,6 +4871,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               endDate: decoded.endDate,
               active: decoded.active,
               autoPost: decoded.autoPost,
+              notifyOnDue: Boolean(decoded.notifyOnDue),
               lastRunDate: decoded.lastRunDate,
               note: decoded.note,
               updatedAt: t.updated_at || nowISO(),
@@ -5215,6 +5219,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         expandedAccounts: new Set(data.accounts.map(a => a.id)),
 
         // Transactions filters
+        txSelectMode: false,
+        txSelectedIds: new Set(),
         txSearch: '',
         txStatusFilter: 'all', // 'all' | 'pending' | 'posted'
         txType: 'all',
@@ -11410,7 +11416,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         });
       }
 
-      function openConfirmModal({ title, message, confirmLabel = 'Elimina', onConfirm }) {
+      function openConfirmModal({ title, message, confirmLabel = 'Elimina', danger = true, onConfirm }) {
         const html = `
           <div class="px-5 py-4 border-b border-[var(--border)]">
             <h2 class="text-base font-semibold">${esc(title)}</h2>
@@ -11419,7 +11425,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">${esc(message)}</p>
             <div class="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border)]">
               <button type="button" data-close-modal class="btn-secondary px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium cursor-pointer">Annulla</button>
-              <button type="button" id="confirm-ok" class="px-4 py-2 rounded-lg text-xs sm:text-sm font-medium cursor-pointer" style="background-color: var(--error); color: var(--primary-foreground);">${esc(confirmLabel)}</button>
+              <button type="button" id="confirm-ok" class="px-4 py-2 rounded-lg text-xs sm:text-sm font-medium cursor-pointer" style="background-color: ${danger ? 'var(--error)' : 'var(--primary)'}; color: var(--primary-foreground);">${esc(confirmLabel)}</button>
             </div>
           </div>
         `;
@@ -12949,10 +12955,89 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           confirmLabel: 'Elimina',
           onConfirm: () => {
             data.transactions = data.transactions.filter(t => t.id !== id);
+            ui.txSelectedIds.delete(id);
             recordDelete('transactions', id);
             persistData();
             render();
             showToast('Movimento eliminato');
+          },
+        });
+      }
+
+      function confirmBulkDeleteTransactions(ids) {
+        const idSet = new Set(Array.isArray(ids) ? ids : Array.from(ids || []));
+        const targets = data.transactions.filter(t => idSet.has(t.id));
+        if (targets.length === 0) return;
+        const count = targets.length;
+        const label = count === 1 ? '1 movimento selezionato' : `${count} movimenti selezionati`;
+        openConfirmModal({
+          title: `Elimina ${count} ${count === 1 ? 'movimento' : 'movimenti'}`,
+          message: `Sei sicuro di voler eliminare definitivamente ${label}? I saldi dei conti verranno ricalcolati automaticamente.`,
+          confirmLabel: `Elimina (${count})`,
+          onConfirm: () => {
+            const removeSet = new Set(targets.map(t => t.id));
+            data.transactions = data.transactions.filter(t => !removeSet.has(t.id));
+            for (const id of removeSet) recordDelete('transactions', id);
+            ui.txSelectedIds.clear();
+            ui.txSelectMode = false;
+            persistData();
+            render();
+            showToast(count === 1 ? '1 movimento eliminato' : `${count} movimenti eliminati`, 'success');
+          },
+        });
+      }
+
+      function confirmBulkDuplicateTransactions(ids) {
+        const idSet = new Set(Array.isArray(ids) ? ids : Array.from(ids || []));
+        const targets = data.transactions.filter(t => idSet.has(t.id));
+        if (targets.length === 0) return;
+        const count = targets.length;
+        const today = todayISO();
+        const label = count === 1 ? '1 movimento selezionato' : `${count} movimenti selezionati`;
+        openConfirmModal({
+          title: `Duplica ${count} ${count === 1 ? 'movimento' : 'movimenti'}`,
+          message: `Vuoi duplicare ${label} con data di oggi (${fmtDate(today)})?`,
+          confirmLabel: `Duplica (${count})`,
+          danger: false,
+          onConfirm: () => {
+            const ts = nowISO();
+            const copies = [];
+            for (const tx of targets) {
+              const copy = {
+                id: uid('tx'),
+                type: tx.type,
+                date: today,
+                amount: Number(tx.amount) || 0,
+                description: tx.description || '',
+                accountId: tx.accountId || null,
+                subaccountId: tx.subaccountId || null,
+                note: tx.note || '',
+                status: isPendingTx(tx) ? 'pending' : 'posted',
+                updatedAt: ts,
+              };
+              if (tx.type === 'transfer') {
+                copy.toAccountId = tx.toAccountId || null;
+                copy.toSubaccountId = tx.toSubaccountId || null;
+              } else if (isSplitTx(tx)) {
+                copy.splits = tx.splits.map(s => ({
+                  categoryId: s.categoryId,
+                  subcategoryId: s.subcategoryId || null,
+                  amount: Number(s.amount) || 0,
+                }));
+                copy.categoryId = copy.splits[0]?.categoryId || null;
+                copy.subcategoryId = copy.splits[0]?.subcategoryId || null;
+              } else {
+                copy.categoryId = tx.categoryId || null;
+                copy.subcategoryId = tx.subcategoryId || null;
+              }
+              copies.push(copy);
+            }
+            data.transactions = [...copies, ...data.transactions];
+            ui.txSelectedIds.clear();
+            ui.txSelectMode = false;
+            persistData();
+            render();
+            showToast(count === 1 ? '1 movimento duplicato' : `${count} movimenti duplicati (${fmtDate(today)})`, 'success');
           },
         });
       }
@@ -12968,7 +13053,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return null;
       }
 
-      function renderTransactionRowCompact(tx, { hideAmount = isPrivacyMasked(), accountFilter = 'all' } = {}) {
+      function renderTransactionRowCompact(tx, { hideAmount = isPrivacyMasked(), accountFilter = 'all', selectMode = false, isSelected = false } = {}) {
         const isTransfer = tx.type === 'transfer';
         const isIncome = tx.type === 'income';
         const pending = isPendingTx(tx);
@@ -12999,8 +13084,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const missingFields = pending && (!hasSub || (!isTransfer && !hasAllCats));
 
         return `
-          <div data-tx-id="${esc(tx.id)}" ${pending ? `data-open-tx="${esc(tx.id)}"` : ''} style="-webkit-touch-callout: none;" class="py-3 flex items-center justify-between gap-2.5 select-none ${pending ? 'cursor-pointer hover:bg-[var(--content)] transition-colors' : ''}">
+          <div data-tx-id="${esc(tx.id)}" ${selectMode ? `data-tx-select-row="${esc(tx.id)}"` : (pending ? `data-open-tx="${esc(tx.id)}"` : '')} style="-webkit-touch-callout: none;${selectMode && isSelected ? ' background-color: color-mix(in srgb, var(--primary) 10%, transparent);' : ''}" class="py-3 flex items-center justify-between gap-2.5 select-none ${selectMode || pending ? 'cursor-pointer hover:bg-[var(--content)] transition-colors' : ''}">
             <div class="flex items-center gap-2.5 min-w-0">
+              ${selectMode ? `<input type="checkbox" data-tx-select-cb="${esc(tx.id)}" ${isSelected ? 'checked' : ''} class="cursor-pointer shrink-0" aria-label="Seleziona movimento" />` : ''}
               <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: var(${dotColor});"></span>
               <div class="min-w-0">
                 <div class="flex items-center gap-1.5 flex-wrap">
@@ -13014,21 +13100,23 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                     ? `Giroconto · ${esc(accLabel)} → ${esc(formatAccountPath(tx.toAccountId, tx.toSubaccountId))}`
                     : `<span ${pending && !hasAllCats ? 'style="color: var(--warning); font-weight: 500;"' : ''}>${esc(catLabel)}</span> · <span ${pending && !hasSub ? 'style="color: var(--warning); font-weight: 500;"' : ''}>${esc(accLabel)}</span>`}
                 </div>
-                ${pending ? `<div class="text-xs text-[var(--muted-foreground)] mt-0.5">${missingFields ? 'Tocca per completare e confermare' : 'Tocca per modificare o confermare'}</div>` : ''}
+                ${pending && !selectMode ? `<div class="text-xs text-[var(--muted-foreground)] mt-0.5">${missingFields ? 'Tocca per completare e confermare' : 'Tocca per modificare o confermare'}</div>` : ''}
               </div>
             </div>
             <div class="flex items-center gap-1 shrink-0">
               <span class="text-sm font-semibold tabular-nums mr-1" style="color: ${amountColor};">${hideAmount ? '•••• €' : `${sign}${fmtCurrency(tx.amount)}`}</span>
-              ${pending ? `
-                <svg class="w-4 h-4 text-[var(--muted-foreground)] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
-              ` : `
-                <button type="button" data-edit-tx="${esc(tx.id)}" class="btn-ghost p-1.5 rounded-md cursor-pointer" title="Modifica movimento" aria-label="Modifica movimento">
-                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+              ${selectMode ? '' : `
+                ${pending ? `
+                  <svg class="w-4 h-4 text-[var(--muted-foreground)] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                ` : `
+                  <button type="button" data-edit-tx="${esc(tx.id)}" class="btn-ghost p-1.5 rounded-md cursor-pointer" title="Modifica movimento" aria-label="Modifica movimento">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                  </button>
+                `}
+                <button type="button" data-del-tx="${esc(tx.id)}" class="btn-danger p-1.5 rounded-md cursor-pointer" title="Elimina movimento" aria-label="Elimina movimento">
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
                 </button>
               `}
-              <button type="button" data-del-tx="${esc(tx.id)}" class="btn-danger p-1.5 rounded-md cursor-pointer" title="Elimina movimento" aria-label="Elimina movimento">
-                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
-              </button>
             </div>
           </div>
         `;
@@ -13248,6 +13336,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const renderTxResultsArea = () => {
           const { filtered, sumIn, sumOut } = computeTxFiltered();
           const hideNums = isPrivacyMasked();
+          const existingIds = new Set(data.transactions.map(t => t.id));
+          for (const sid of Array.from(ui.txSelectedIds)) {
+            if (!existingIds.has(sid)) ui.txSelectedIds.delete(sid);
+          }
+          const selMode = Boolean(ui.txSelectMode);
+          const selectedCount = ui.txSelectedIds.size;
+          const visibleSelectedCount = filtered.filter(t => ui.txSelectedIds.has(t.id)).length;
+          const allVisibleSelected = filtered.length > 0 && visibleSelectedCount === filtered.length;
+
           const resetBar = container.querySelector('#tx-filter-reset-bar');
           const countLabel = container.querySelector('#tx-filter-count-label');
           if (resetBar && countLabel) {
@@ -13260,14 +13357,53 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const resultsArea = container.querySelector('#tx-results-area');
           if (!resultsArea) return;
           resultsArea.innerHTML = `
-            <div class="surface-card rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm">
-              <span class="font-medium text-[var(--muted-foreground)]">${hideNums ? '••' : filtered.length} ${filtered.length === 1 ? 'operazione' : 'operazioni'} <span class="text-xs font-normal">· tieni premuto per duplicare</span></span>
+            <div class="surface-card rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs sm:text-sm">
+              <div class="flex items-center gap-2.5 flex-wrap">
+                <span class="font-medium text-[var(--muted-foreground)]">${hideNums ? '••' : filtered.length} ${filtered.length === 1 ? 'operazione' : 'operazioni'}${!selMode ? ` <span class="text-xs font-normal">· tieni premuto per duplicare</span>` : ''}</span>
+                ${filtered.length > 0 ? `
+                  <button type="button" id="btn-tx-select-mode"
+                    class="${selMode ? 'btn-primary' : 'btn-secondary'} px-2.5 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+                    <span>${selMode ? 'Fine selezione' : 'Seleziona'}</span>
+                  </button>
+                ` : ''}
+              </div>
               <div class="flex flex-wrap items-center gap-3 tabular-nums">
                 <span>Entrate: <strong style="color: ${hideNums ? 'var(--foreground)' : 'var(--success)'};">${hideNums ? '•••• €' : `+${fmtCurrency(sumIn)}`}</strong></span>
                 <span>Uscite: <strong style="color: ${hideNums ? 'var(--foreground)' : 'var(--error)'};">${hideNums ? '•••• €' : `-${fmtCurrency(sumOut)}`}</strong></span>
                 <span>Netto: <strong>${hideNums ? '•••• €' : `${sumIn - sumOut >= 0 ? '+' : ''}${fmtCurrency(sumIn - sumOut)}`}</strong></span>
               </div>
             </div>
+
+            ${selMode ? `
+              <div class="rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs sm:text-sm"
+                style="border-color: var(--primary); background-color: color-mix(in srgb, var(--primary) 9%, transparent);">
+                <div class="flex items-center gap-2.5 flex-wrap">
+                  <button type="button" id="btn-tx-select-all" class="btn-secondary px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer">
+                    ${allVisibleSelected ? 'Deseleziona tutti' : 'Seleziona tutti'}
+                  </button>
+                  <span class="font-semibold tabular-nums">
+                    ${selectedCount === 0 ? 'Seleziona i movimenti' : `${selectedCount} ${selectedCount === 1 ? 'selezionato' : 'selezionati'}`}
+                  </span>
+                </div>
+                <div class="flex items-center gap-2 flex-wrap">
+                  <button type="button" id="btn-tx-bulk-dup" ${selectedCount === 0 ? 'disabled' : ''}
+                    class="btn-primary px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${selectedCount === 0 ? 'opacity-40 pointer-events-none' : ''}">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span>Duplica${selectedCount > 0 ? ` (${selectedCount})` : ''}</span>
+                  </button>
+                  <button type="button" id="btn-tx-bulk-del" ${selectedCount === 0 ? 'disabled' : ''}
+                    class="px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${selectedCount === 0 ? 'opacity-40 pointer-events-none' : ''}"
+                    style="background-color: var(--error); color: var(--primary-foreground);">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+                    <span>Elimina${selectedCount > 0 ? ` (${selectedCount})` : ''}</span>
+                  </button>
+                  <button type="button" id="btn-tx-bulk-cancel" class="btn-ghost px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer">
+                    Annulla
+                  </button>
+                </div>
+              </div>
+            ` : ''}
 
             <div class="surface-card rounded-xl overflow-hidden">
               ${filtered.length === 0 ? `
@@ -13288,12 +13424,17 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                   <table class="w-full text-left border-collapse">
                     <thead>
                       <tr class="border-b border-[var(--border)] bg-[var(--content)] text-xs text-[var(--muted-foreground)]">
+                        ${selMode ? `
+                          <th class="py-2.5 px-3 w-10">
+                            <input type="checkbox" id="tx-select-all-cb" ${allVisibleSelected ? 'checked' : ''} class="cursor-pointer" aria-label="Seleziona tutti i movimenti visibili" />
+                          </th>
+                        ` : ''}
                         <th class="py-2.5 px-4 font-medium">Data</th>
                         <th class="py-2.5 px-4 font-medium">Descrizione</th>
                         <th class="py-2.5 px-4 font-medium">Categoria / Sottocategoria</th>
                         <th class="py-2.5 px-4 font-medium">Conto / Sottoconto</th>
                         <th class="py-2.5 px-4 font-medium text-right">Importo</th>
-                        <th class="py-2.5 px-3 font-medium text-right w-28">Azioni</th>
+                        ${selMode ? '' : `<th class="py-2.5 px-3 font-medium text-right w-28">Azioni</th>`}
                       </tr>
                     </thead>
                     <tbody class="divide-y divide-[var(--card-border)] text-sm">
@@ -13313,8 +13454,14 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                           ? (transferDir === 'in' ? '+' : transferDir === 'out' ? '-' : '')
                           : (isIncome ? '+' : '-');
                         const hasSub = Boolean(tx.accountId && tx.subaccountId && getSubaccount(tx.accountId, tx.subaccountId));
+                        const isSelected = selMode && ui.txSelectedIds.has(tx.id);
                         return `
-                          <tr data-tx-id="${esc(tx.id)}" ${pending ? `data-open-tx="${esc(tx.id)}"` : ''} style="-webkit-touch-callout: none;" class="hover:bg-[var(--content)] transition-colors select-none ${pending ? 'cursor-pointer' : ''}">
+                          <tr data-tx-id="${esc(tx.id)}" ${selMode ? `data-tx-select-row="${esc(tx.id)}"` : (pending ? `data-open-tx="${esc(tx.id)}"` : '')} style="-webkit-touch-callout: none;${isSelected ? ' background-color: color-mix(in srgb, var(--primary) 10%, transparent);' : ''}" class="hover:bg-[var(--content)] transition-colors select-none ${selMode || pending ? 'cursor-pointer' : ''}">
+                            ${selMode ? `
+                              <td class="py-3 px-3">
+                                <input type="checkbox" data-tx-select-cb="${esc(tx.id)}" ${isSelected ? 'checked' : ''} class="cursor-pointer" aria-label="Seleziona movimento" />
+                              </td>
+                            ` : ''}
                             <td class="py-3 px-4 text-xs text-[var(--muted-foreground)] whitespace-nowrap tabular-nums">${fmtDate(tx.date)}</td>
                             <td class="py-3 px-4">
                               <div class="flex items-center gap-1.5 flex-wrap">
@@ -13359,14 +13506,16 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                             <td class="py-3 px-4 text-right font-semibold tabular-nums whitespace-nowrap" style="color: ${amtColor};">
                               ${hideNums ? '•••• €' : `${sign}${fmtCurrency(tx.amount)}`}
                             </td>
-                            <td class="py-3 px-3 text-right whitespace-nowrap">
-                              <button type="button" data-edit-tx="${esc(tx.id)}" class="btn-ghost p-1.5 rounded-md cursor-pointer" title="${pending ? 'Modifica o conferma' : 'Modifica'}">
-                                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-                              </button>
-                              <button type="button" data-del-tx="${esc(tx.id)}" class="btn-danger p-1.5 rounded-md cursor-pointer" title="Elimina">
-                                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
-                              </button>
-                            </td>
+                            ${selMode ? '' : `
+                              <td class="py-3 px-3 text-right whitespace-nowrap">
+                                <button type="button" data-edit-tx="${esc(tx.id)}" class="btn-ghost p-1.5 rounded-md cursor-pointer" title="${pending ? 'Modifica o conferma' : 'Modifica'}">
+                                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                                </button>
+                                <button type="button" data-del-tx="${esc(tx.id)}" class="btn-danger p-1.5 rounded-md cursor-pointer" title="Elimina">
+                                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+                                </button>
+                              </td>
+                            `}
                           </tr>
                         `;
                       }).join('')}
@@ -13375,11 +13524,52 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 </div>
 
                 <div class="md:hidden divide-y divide-[var(--card-border)] px-3.5">
-                  ${filtered.map(tx => renderTransactionRowCompact(tx, { accountFilter: ui.txAccountFilters })).join('')}
+                  ${filtered.map(tx => renderTransactionRowCompact(tx, { accountFilter: ui.txAccountFilters, selectMode: selMode, isSelected: selMode && ui.txSelectedIds.has(tx.id) })).join('')}
                 </div>
               `}
             </div>
           `;
+
+          const toggleSelectId = (id) => {
+            if (!id) return;
+            if (ui.txSelectedIds.has(id)) ui.txSelectedIds.delete(id);
+            else ui.txSelectedIds.add(id);
+            renderTxResultsArea();
+          };
+          const toggleSelectAllVisible = () => {
+            if (allVisibleSelected) {
+              for (const tx of filtered) ui.txSelectedIds.delete(tx.id);
+            } else {
+              for (const tx of filtered) ui.txSelectedIds.add(tx.id);
+            }
+            renderTxResultsArea();
+          };
+
+          resultsArea.querySelector('#btn-tx-select-mode')?.addEventListener('click', () => {
+            ui.txSelectMode = !ui.txSelectMode;
+            if (!ui.txSelectMode) ui.txSelectedIds.clear();
+            renderTxResultsArea();
+          });
+          resultsArea.querySelector('#btn-tx-select-all')?.addEventListener('click', toggleSelectAllVisible);
+          resultsArea.querySelector('#tx-select-all-cb')?.addEventListener('change', toggleSelectAllVisible);
+          resultsArea.querySelector('#btn-tx-bulk-cancel')?.addEventListener('click', () => {
+            ui.txSelectMode = false;
+            ui.txSelectedIds.clear();
+            renderTxResultsArea();
+          });
+          resultsArea.querySelector('#btn-tx-bulk-dup')?.addEventListener('click', () => {
+            confirmBulkDuplicateTransactions(ui.txSelectedIds);
+          });
+          resultsArea.querySelector('#btn-tx-bulk-del')?.addEventListener('click', () => {
+            confirmBulkDeleteTransactions(ui.txSelectedIds);
+          });
+          resultsArea.querySelectorAll('[data-tx-select-cb]').forEach(cb => {
+            cb.addEventListener('click', (e) => e.stopPropagation());
+            cb.addEventListener('change', () => toggleSelectId(cb.getAttribute('data-tx-select-cb')));
+          });
+          resultsArea.querySelectorAll('[data-tx-select-row]').forEach(row => {
+            row.addEventListener('click', () => toggleSelectId(row.getAttribute('data-tx-select-row')));
+          });
 
           resultsArea.querySelector('#empty-goto-notif')?.addEventListener('click', () => {
             ui.lastMainView = 'transactions';
@@ -13389,26 +13579,28 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             window.scrollTo(0, 0);
           });
           resultsArea.querySelector('#empty-new-tx')?.addEventListener('click', () => openTransactionModal());
-          resultsArea.querySelectorAll('[data-open-tx]').forEach(row => {
-            row.addEventListener('click', () => {
-              const tx = data.transactions.find(t => t.id === row.getAttribute('data-open-tx'));
-              if (tx) openTransactionModal(tx, tx.type, { confirmPending: isPendingTx(tx) });
+          if (!selMode) {
+            resultsArea.querySelectorAll('[data-open-tx]').forEach(row => {
+              row.addEventListener('click', () => {
+                const tx = data.transactions.find(t => t.id === row.getAttribute('data-open-tx'));
+                if (tx) openTransactionModal(tx, tx.type, { confirmPending: isPendingTx(tx) });
+              });
             });
-          });
-          resultsArea.querySelectorAll('[data-edit-tx]').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-              e.stopPropagation();
-              const tx = data.transactions.find(t => t.id === btn.getAttribute('data-edit-tx'));
-              if (tx) openTransactionModal(tx, tx.type, { confirmPending: isPendingTx(tx) });
+            resultsArea.querySelectorAll('[data-edit-tx]').forEach(btn => {
+              btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const tx = data.transactions.find(t => t.id === btn.getAttribute('data-edit-tx'));
+                if (tx) openTransactionModal(tx, tx.type, { confirmPending: isPendingTx(tx) });
+              });
             });
-          });
-          resultsArea.querySelectorAll('[data-del-tx]').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-              e.stopPropagation();
-              confirmDeleteTransaction(btn.getAttribute('data-del-tx'));
+            resultsArea.querySelectorAll('[data-del-tx]').forEach(btn => {
+              btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                confirmDeleteTransaction(btn.getAttribute('data-del-tx'));
+              });
             });
-          });
-          attachTxLongPressHandlers(resultsArea);
+            attachTxLongPressHandlers(resultsArea);
+          }
         };
 
         renderTxResultsArea();
@@ -13729,6 +13921,28 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         rec.updatedAt = nowISO();
       }
 
+      function sendScheduledReminderNotification(rec, tx, occDate) {
+        if (isDemoMode || !rec || !rec.notifyOnDue) return;
+        const typeLabel = rec.type === 'transfer' ? 'Giroconto programmato' : rec.type === 'income' ? 'Entrata programmata' : 'Spesa programmata';
+        const statusLabel = tx && tx.status === 'pending' ? 'In "Da contabilizzare"' : 'Contabilizzato';
+        const amtStr = fmtCurrency(tx ? tx.amount : rec.amount);
+        const title = `Promemoria: ${rec.description || typeLabel}`;
+        const body = `${typeLabel} · ${amtStr} (${fmtDate(occDate)}) · ${statusLabel}`;
+        try {
+          if (window.AndroidBridge && typeof window.AndroidBridge.notifyScheduledReminder === 'function') {
+            window.AndroidBridge.notifyScheduledReminder(title, body);
+            return;
+          }
+          if (window.AndroidBridge && typeof window.AndroidBridge.notifyRuleExecuted === 'function') {
+            window.AndroidBridge.notifyRuleExecuted(title, body);
+            return;
+          }
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            new Notification(title, { body });
+          }
+        } catch (_) {}
+      }
+
       function processDueScheduledTransactions(showNotice = true) {
         const list = data.scheduled || [];
         if (list.length === 0) return 0;
@@ -13755,6 +13969,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               data.transactions.unshift(tx);
               if (tx.status === 'pending') generatedPending++;
               else generatedPosted++;
+              if (rec.notifyOnDue) {
+                sendScheduledReminderNotification(rec, tx, occDate);
+              }
             }
             advanceScheduledAfterRun(rec, occDate);
             safety++;
@@ -13903,6 +14120,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           endDate: existingRec ? (existingRec.endDate || '') : '',
           active: existingRec ? existingRec.active !== false : true,
           autoPost: existingRec ? Boolean(existingRec.autoPost) : false,
+          notifyOnDue: existingRec ? Boolean(existingRec.notifyOnDue) : false,
           note: existingRec ? (existingRec.note || '') : '',
         };
 
@@ -14049,6 +14267,14 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               </select>
             </div>
 
+            <label class="flex items-start gap-2.5 p-3 rounded-lg border border-[var(--card-border)] bg-[var(--content)] cursor-pointer">
+              <input id="sc-notify-due" type="checkbox" ${state.notifyOnDue ? 'checked' : ''} class="mt-0.5 cursor-pointer shrink-0" />
+              <div class="min-w-0">
+                <div class="text-xs sm:text-sm font-medium">Invia notifica di promemoria sul telefono</div>
+                <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Avvisami con una notifica quando questa operazione programmata si verifica.</div>
+              </div>
+            </label>
+
             <div>
               <label class="block text-xs text-[var(--muted-foreground)] mb-1" for="sc-note">Note (opzionale)</label>
               <input id="sc-note" type="text" placeholder="Dettagli aggiuntivi..." value="${esc(state.note)}" class="input-field w-full rounded-lg px-3 py-2 text-sm" />
@@ -14090,6 +14316,16 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const errBox = panel.querySelector('#sc-error');
 
           panel.querySelectorAll('[data-close-modal]').forEach(btn => btn.addEventListener('click', closeModal));
+          panel.querySelector('#sc-notify-due')?.addEventListener('change', (e) => {
+            if (!e.target.checked) return;
+            try {
+              if (window.AndroidBridge && window.AndroidBridge.hasPostNotificationsPermission && !window.AndroidBridge.hasPostNotificationsPermission()) {
+                window.AndroidBridge.requestPostNotificationsPermission?.();
+              } else if (!window.AndroidBridge && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+                Notification.requestPermission?.();
+              }
+            } catch (_) {}
+          });
           const showError = (msg) => { errBox.textContent = msg; errBox.classList.remove('hidden'); };
 
           const updateSpreadPreview = () => {
@@ -14247,6 +14483,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               endDate,
               active: isEdit ? existingRec.active !== false : true,
               autoPost: panel.querySelector('#sc-mode').value === 'posted',
+              notifyOnDue: Boolean(panel.querySelector('#sc-notify-due')?.checked),
               lastRunDate: isEdit ? (existingRec.lastRunDate || '') : '',
               note: panel.querySelector('#sc-note').value.trim(),
               updatedAt: nowISO(),
@@ -14439,6 +14676,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                               <span class="text-xs px-2 py-0.5 rounded-md ${isSpread ? 'font-medium' : 'surface-subtle text-[var(--muted-foreground)]'}"
                                 style="${isSpread ? 'color: var(--primary); background-color: color-mix(in srgb, var(--primary) 12%, transparent);' : ''}">${esc(freqLabel)}</span>
                               ${isTransfer ? `<span class="text-xs px-2 py-0.5 rounded-md" style="color: var(--primary); background-color: color-mix(in srgb, var(--primary) 12%, transparent);">Giroconto</span>` : ''}
+                              ${rec.notifyOnDue ? `<span class="text-xs px-2 py-0.5 rounded-md inline-flex items-center gap-1 font-medium" style="color: var(--warning); background-color: color-mix(in srgb, var(--warning) 14%, transparent);" title="Notifica promemoria attiva">🔔 Promemoria</span>` : ''}
                             </div>
                             <div class="text-xs text-[var(--muted-foreground)]">${esc(subPath)}</div>
                             <div class="flex items-center gap-1.5 flex-wrap pt-0.5">
