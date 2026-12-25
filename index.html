@@ -1195,7 +1195,11 @@ notify pgrst, 'reload schema';`;
             normalized = cleaned.replace(/,/g, '');
           }
         } else if (cleaned.includes(',')) {
-          normalized = cleaned.replace(',', '.');
+          if (/^[+-]?\d{1,3}(,\d{3})+$/.test(cleaned)) {
+            normalized = cleaned.replace(/,/g, '');
+          } else {
+            normalized = cleaned.replace(',', '.');
+          }
         } else if (/^[+-]?\d{1,3}(\.\d{3})+$/.test(cleaned)) {
           normalized = cleaned.replace(/\./g, '');
         }
@@ -1605,6 +1609,7 @@ notify pgrst, 'reload schema';`;
         }));
         const categories = (raw.categories || []).map(c => ({
           ...c,
+          kind: (c.kind === 'income' || c.type === 'income') ? 'income' : 'expense',
           updatedAt: c.updatedAt || ts,
           subcategories: (c.subcategories || []).map(s => ({
             ...s,
@@ -1731,7 +1736,11 @@ notify pgrst, 'reload schema';`;
         };
       }
 
+      let isDemoMode = false;
+      let realDataBackup = null;
+
       function pushNotifSettingsToAndroid(cfg) {
+        if (isDemoMode) return;
         try {
           if (window.AndroidBridge && window.AndroidBridge.setNotificationMonitorConfig) {
             window.AndroidBridge.setNotificationMonitorConfig(JSON.stringify({
@@ -1797,12 +1806,266 @@ notify pgrst, 'reload schema';`;
 
       const notifSettings = loadNotifSettings();
 
+      const WIDGET_PRESETS_KEY = 'gestione_spese_widget_presets_v1';
+
+      function defaultWidgetPresets() {
+        return {
+          updatedAt: '',
+          presets: {
+            ped_bp: {
+              key: 'ped_bp',
+              label: 'Ped+Bp',
+              items: [
+                { id: 'wp_pedbp_1', type: 'expense', description: 'Pedaggio', amount: 0, accountId: null, subaccountId: null, categoryId: null, subcategoryId: null, status: 'posted' },
+                { id: 'wp_pedbp_2', type: 'income', description: 'Bp', amount: 0, accountId: null, subaccountId: null, categoryId: null, subcategoryId: null, status: 'posted' },
+              ],
+            },
+            ped: {
+              key: 'ped',
+              label: 'Ped',
+              items: [
+                { id: 'wp_ped_1', type: 'expense', description: 'Pedaggio', amount: 0, accountId: null, subaccountId: null, categoryId: null, subcategoryId: null, status: 'posted' },
+              ],
+            },
+          },
+          customButtons: [
+            {
+              id: 'wcb_spesa_bp',
+              label: 'Spesa Bp',
+              type: 'expense',
+              description: 'Spesa Bp',
+              accountId: null,
+              subaccountId: null,
+              categoryId: null,
+              subcategoryId: null,
+              status: 'posted',
+            },
+          ],
+        };
+      }
+
+      function normalizeWidgetPresetsObj(raw) {
+        const defs = defaultWidgetPresets();
+        const srcPresets = (raw && raw.presets && typeof raw.presets === 'object') ? raw.presets : {};
+        const normPreset = (key, fallback) => {
+          const p = srcPresets[key] || {};
+          const rawItems = Array.isArray(p.items) ? p.items : fallback.items;
+          const items = rawItems.map((it, idx) => ({
+            id: String(it?.id || `wp_${key}_${idx + 1}`),
+            type: it?.type === 'income' ? 'income' : 'expense',
+            description: String(it?.description || '').trim(),
+            amount: Math.max(0, Math.round((Number(it?.amount) || 0) * 100) / 100),
+            accountId: it?.accountId || null,
+            subaccountId: it?.subaccountId || null,
+            categoryId: it?.categoryId || null,
+            subcategoryId: it?.subcategoryId || null,
+            status: it?.status === 'pending' ? 'pending' : 'posted',
+          }));
+          return {
+            key,
+            label: String(p.label || fallback.label).trim() || fallback.label,
+            items: items.length > 0 ? items : fallback.items.map(x => ({ ...x })),
+          };
+        };
+        const rawCustom = Array.isArray(raw?.customButtons) ? raw.customButtons : defs.customButtons;
+        const customButtons = rawCustom.map((cb, idx) => ({
+          id: String(cb?.id || `wcb_${idx + 1}`),
+          label: String(cb?.label || '').trim() || `Spesa ${idx + 1}`,
+          type: cb?.type === 'income' ? 'income' : 'expense',
+          description: String(cb?.description || '').trim(),
+          accountId: cb?.accountId || null,
+          subaccountId: cb?.subaccountId || null,
+          categoryId: cb?.categoryId || null,
+          subcategoryId: cb?.subcategoryId || null,
+          status: cb?.status === 'pending' ? 'pending' : 'posted',
+        }));
+        return {
+          updatedAt: String(raw?.updatedAt || ''),
+          presets: {
+            ped_bp: normPreset('ped_bp', defs.presets.ped_bp),
+            ped: normPreset('ped', defs.presets.ped),
+          },
+          customButtons,
+        };
+      }
+
+      let lastPushedWidgetPresetsHash = '';
+
+      function pushWidgetPresetsToAndroid(cfg, force = false) {
+        if (isDemoMode) return;
+        try {
+          if (window.AndroidBridge && typeof window.AndroidBridge.setWidgetPresetsConfig === 'function') {
+            const payload = JSON.stringify(cfg);
+            if (!force && payload === lastPushedWidgetPresetsHash) return;
+            window.AndroidBridge.setWidgetPresetsConfig(payload);
+            lastPushedWidgetPresetsHash = payload;
+          }
+        } catch (_) {}
+      }
+
+      function loadWidgetPresets() {
+        try {
+          const raw = localStorage.getItem(WIDGET_PRESETS_KEY);
+          if (raw) return normalizeWidgetPresetsObj(JSON.parse(raw));
+        } catch (_) {}
+        return defaultWidgetPresets();
+      }
+
+      function saveWidgetPresets({ triggerSync = true, touchTs = true } = {}) {
+        if (touchTs) widgetPresets.updatedAt = nowISO();
+        try {
+          localStorage.setItem(WIDGET_PRESETS_KEY, JSON.stringify(widgetPresets));
+        } catch (_) {}
+        pushWidgetPresetsToAndroid(widgetPresets);
+        if (triggerSync && !isDemoMode && typeof syncMeta !== 'undefined' && syncMeta.autoSync && typeof isSupabaseConnected === 'function' && isSupabaseConnected()) {
+          scheduleAutoSync();
+        }
+      }
+
+      function applyWidgetPresetsSnapshot(rawObj) {
+        if (!rawObj || typeof rawObj !== 'object') return;
+        const norm = normalizeWidgetPresetsObj(rawObj);
+        widgetPresets.updatedAt = norm.updatedAt;
+        widgetPresets.presets = norm.presets;
+        widgetPresets.customButtons = norm.customButtons;
+        saveWidgetPresets({ triggerSync: false, touchTs: false });
+      }
+
+      const widgetPresets = loadWidgetPresets();
+
+      function executeWidgetPreset(presetKey, dateISO = todayISO(), { showNotice = true } = {}) {
+        const preset = widgetPresets?.presets?.[presetKey];
+        if (!preset || !Array.isArray(preset.items)) return 0;
+        const validItems = preset.items.filter(it => (Number(it.amount) || 0) > 0);
+        if (validItems.length === 0) {
+          if (showNotice) showToast(`Configura prima i movimenti per "${preset.label}" in Impostazioni → Widget`, 'info');
+          return 0;
+        }
+        const ts = nowISO();
+        let addedCount = 0;
+        let netDelta = 0;
+        for (const it of validItems) {
+          const txType = it.type === 'income' ? 'income' : 'expense';
+          const amt = Math.round((Number(it.amount) || 0) * 100) / 100;
+          const accId = it.accountId && getAccount(it.accountId) ? it.accountId : null;
+          const subId = accId && it.subaccountId && getSubaccount(accId, it.subaccountId) ? it.subaccountId : null;
+          const catObj = it.categoryId ? getCategory(it.categoryId) : null;
+          const catId = catObj && catObj.kind === txType ? catObj.id : null;
+          const scatId = catId && it.subcategoryId && getSubcategory(catId, it.subcategoryId) ? it.subcategoryId : null;
+          const tx = {
+            id: uid('tx'),
+            type: txType,
+            date: dateISO || todayISO(),
+            amount: amt,
+            description: it.description || preset.label,
+            accountId: accId,
+            subaccountId: subId,
+            categoryId: catId,
+            subcategoryId: scatId,
+            note: `Registrato da widget (${preset.label})`,
+            status: (it.status === 'pending' || !subId || !catId) ? 'pending' : 'posted',
+            updatedAt: ts,
+          };
+          data.transactions.unshift(tx);
+          addedCount++;
+          netDelta += txType === 'income' ? amt : -amt;
+        }
+        netDelta = Math.round(netDelta * 100) / 100;
+        if (addedCount > 0) {
+          persistData();
+          if (showNotice) {
+            const sign = netDelta > 0.004 ? '+' : (netDelta < -0.004 ? '-' : '');
+            showToast(`${preset.label}: ${addedCount === 1 ? '1 movimento registrato' : `${addedCount} movimenti registrati`} (${sign}${fmtCurrency(Math.abs(netDelta))})`, 'success');
+          }
+        }
+        return addedCount;
+      }
+
+      function executeWidgetCustomButton(buttonId, rawAmount, dateISO = todayISO(), { showNotice = true } = {}) {
+        const list = Array.isArray(widgetPresets?.customButtons) ? widgetPresets.customButtons : [];
+        const cb = list.find(b => b.id === buttonId);
+        const amt = Math.round((Number(rawAmount) || 0) * 100) / 100;
+        if (!cb || amt <= 0) {
+          if (showNotice) showToast('Inserisci un importo valido maggiore di 0', 'error');
+          return 0;
+        }
+        const txType = cb.type === 'income' ? 'income' : 'expense';
+        const accId = cb.accountId && getAccount(cb.accountId) ? cb.accountId : null;
+        const subId = accId && cb.subaccountId && getSubaccount(accId, cb.subaccountId) ? cb.subaccountId : null;
+        const catObj = cb.categoryId ? getCategory(cb.categoryId) : null;
+        const catId = catObj && catObj.kind === txType ? catObj.id : null;
+        const scatId = catId && cb.subcategoryId && getSubcategory(catId, cb.subcategoryId) ? cb.subcategoryId : null;
+        const tx = {
+          id: uid('tx'),
+          type: txType,
+          date: dateISO || todayISO(),
+          amount: amt,
+          description: cb.description || cb.label || 'Spesa rapida',
+          accountId: accId,
+          subaccountId: subId,
+          categoryId: catId,
+          subcategoryId: scatId,
+          note: `Registrato da widget (${cb.label})`,
+          status: (cb.status === 'pending' || !subId || !catId) ? 'pending' : 'posted',
+          updatedAt: nowISO(),
+        };
+        data.transactions.unshift(tx);
+        persistData();
+        if (showNotice) {
+          const sign = txType === 'income' ? '+' : '-';
+          showToast(`${cb.label}: registrato (${sign}${fmtCurrency(amt)})`, 'success');
+        }
+        return 1;
+      }
+
+      function drainWidgetPendingTriggers(showNotice = true) {
+        if (isDemoMode) return 0;
+        try {
+          if (!window.AndroidBridge) return 0;
+          const canPeekAck = typeof window.AndroidBridge.peekPendingWidgetTriggers === 'function'
+            && typeof window.AndroidBridge.ackPendingWidgetTriggers === 'function';
+          let raw = '[]';
+          if (canPeekAck) {
+            raw = window.AndroidBridge.peekPendingWidgetTriggers();
+          } else if (typeof window.AndroidBridge.popPendingWidgetTriggers === 'function') {
+            raw = window.AndroidBridge.popPendingWidgetTriggers();
+          } else {
+            return 0;
+          }
+          const list = JSON.parse(raw || '[]');
+          if (!Array.isArray(list) || list.length === 0) return 0;
+          let totalAdded = 0;
+          const ackIds = [];
+          for (const trig of list) {
+            if (!trig) continue;
+            if (trig.kind === 'custom_amount' && trig.customButtonId && Number(trig.amount) > 0) {
+              totalAdded += executeWidgetCustomButton(trig.customButtonId, Number(trig.amount), trig.date || todayISO(), { showNotice: false });
+            } else if (trig.presetKey) {
+              totalAdded += executeWidgetPreset(trig.presetKey, trig.date || todayISO(), { showNotice: false });
+            }
+            if (trig.id) ackIds.push(String(trig.id));
+          }
+          if (canPeekAck && ackIds.length > 0) {
+            try { window.AndroidBridge.ackPendingWidgetTriggers(JSON.stringify(ackIds)); } catch (_) {}
+          }
+          if (totalAdded > 0) {
+            syncDailyStatsSnapshotToAndroid();
+            if (showNotice) {
+              showToast(`${totalAdded === 1 ? '1 movimento registrato' : `${totalAdded} movimenti registrati`} dal widget`, 'success');
+            }
+          }
+          return totalAdded;
+        } catch (_) {
+          return 0;
+        }
+      }
+
       const appUpdateState = {
         supported: false,
-        apkVersionCode: 56,
-        apkVersionName: '1.23.0',
-        activeVersionCode: 71,
-        activeVersionName: '1.26.4',
+        apkVersionCode: 62,
+        apkVersionName: '1.29.0',
+        activeVersionCode: 78,
+        activeVersionName: '1.29.1',
         isOtaActive: false,
         autoUpdate: true,
         status: 'idle',
@@ -2651,6 +2914,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         syncMeta.session = null;
         syncMeta.lastSyncAt = null;
         syncMeta.deletedIds = emptyDeletedIds();
+        syncMeta.recentTombstones = emptyRecentTombstones();
         syncRuntime.status = 'local';
         syncRuntime.lastError = null;
         saveSyncMeta();
@@ -2658,8 +2922,22 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         Object.assign(authConfig, defaultAuthConfig());
         saveAuthConfig();
 
+        Object.assign(notifSettings, defaultNotifSettings());
+        notifSettings.updatedAt = '';
+        Object.assign(widgetPresets, defaultWidgetPresets());
+        widgetPresets.updatedAt = '';
+        try {
+          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(NOTIF_SETTINGS_KEY);
+          localStorage.removeItem(WIDGET_PRESETS_KEY);
+          localStorage.removeItem(LEARNED_RULES_KEY);
+          localStorage.removeItem(LEARNED_SUBACC_RULES_KEY);
+        } catch (_) {}
+
         applyFreshStarterToData(false);
-        try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+        pushNotifSettingsToAndroid(notifSettings);
+        pushWidgetPresetsToAndroid(widgetPresets, true);
+        syncDailyStatsSnapshotToAndroid();
 
         ui.view = 'overview';
         ui.settingsTab = 'menu';
@@ -2717,10 +2995,19 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const isPendingLink = lower.startsWith('gestionespese://pending');
         const isOverviewLink = lower.startsWith('gestionespese://overview');
         const isRulesLink = lower.startsWith('gestionespese://rules');
-        if (!isVoice && !isAdd && !isPendingLink && !isOverviewLink && !isRulesLink) return false;
+        const isWidgetSettingsLink = lower.startsWith('gestionespese://widget-settings');
+        if (!isVoice && !isAdd && !isPendingLink && !isOverviewLink && !isRulesLink && !isWidgetSettingsLink) return false;
 
         if (authRuntime.locked || authRuntime.onboarding) {
           authRuntime.pendingAppLinkUri = raw;
+          return true;
+        }
+
+        if (isWidgetSettingsLink) {
+          ui.view = 'settings';
+          ui.settingsTab = 'widget';
+          render();
+          window.scrollTo(0, 0);
           return true;
         }
 
@@ -3532,9 +3819,6 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return starter;
       }
 
-      let isDemoMode = false;
-      let realDataBackup = null;
-
       function saveDataLocal(d) {
         try {
           localStorage.setItem(isDemoMode ? DEMO_STORAGE_KEY : STORAGE_KEY, JSON.stringify(d));
@@ -3637,8 +3921,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const today = todayISO();
           let pendingCount = 0;
           let pendingTotal = 0;
+          let todayIncomeTotal = 0;
           let todayExpenseTotal = 0;
           let todayExpenseCount = 0;
+          let todayTxCount = 0;
           let todayPendingExpenseCount = 0;
           for (const tx of data.transactions || []) {
             const amt = Number(tx.amount) || 0;
@@ -3647,19 +3933,30 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               pendingCount++;
               if (tx.type === 'expense') pendingTotal += amt;
             }
-            if (tx.type === 'expense' && tx.date === today) {
-              todayExpenseTotal += amt;
-              todayExpenseCount++;
-              if (pend) todayPendingExpenseCount++;
+            if (tx.date === today) {
+              if (tx.type === 'expense') {
+                todayExpenseTotal += amt;
+                todayExpenseCount++;
+                todayTxCount++;
+                if (pend) todayPendingExpenseCount++;
+              } else if (tx.type === 'income') {
+                todayIncomeTotal += amt;
+                todayTxCount++;
+              }
             }
           }
+          const todayNetTotal = Math.round((todayIncomeTotal - todayExpenseTotal) * 100) / 100;
           window.AndroidBridge.updateDailyStatsSnapshot(JSON.stringify({
             date: today,
             pendingCount,
             pendingTotal: Math.round(pendingTotal * 100) / 100,
+            todayIncomeTotal: Math.round(todayIncomeTotal * 100) / 100,
             todayExpenseTotal: Math.round(todayExpenseTotal * 100) / 100,
+            todayNetTotal,
             todayExpenseCount,
+            todayTxCount,
             todayPendingExpenseCount,
+            hideNumbers: Boolean(typeof ui !== 'undefined' && ui.overviewHideNumbers),
           }));
         } catch (_) {}
       }
@@ -3722,7 +4019,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           {
             id: 'demo_cat_casa',
             name: 'Casa e Utenze',
-            type: 'expense',
+            kind: 'expense',
             color: '--chart-1',
             updatedAt: ts,
             subcategories: [
@@ -3734,7 +4031,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           {
             id: 'demo_cat_food',
             name: 'Alimentari',
-            type: 'expense',
+            kind: 'expense',
             color: '--chart-2',
             updatedAt: ts,
             subcategories: [
@@ -3745,7 +4042,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           {
             id: 'demo_cat_trans',
             name: 'Trasporti',
-            type: 'expense',
+            kind: 'expense',
             color: '--chart-3',
             updatedAt: ts,
             subcategories: [
@@ -3756,7 +4053,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           {
             id: 'demo_cat_svago',
             name: 'Tempo Libero',
-            type: 'expense',
+            kind: 'expense',
             color: '--chart-4',
             updatedAt: ts,
             subcategories: [
@@ -3768,7 +4065,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           {
             id: 'demo_cat_salute',
             name: 'Salute',
-            type: 'expense',
+            kind: 'expense',
             color: '--chart-5',
             updatedAt: ts,
             subcategories: [
@@ -3779,7 +4076,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           {
             id: 'demo_cat_income',
             name: 'Entrate',
-            type: 'income',
+            kind: 'income',
             color: '--chart-7',
             updatedAt: ts,
             subcategories: [
@@ -4136,28 +4433,42 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return headers;
       }
 
+      let sbRefreshInFlight = null;
+
       async function sbRefreshSession() {
         if (!syncMeta.session?.refresh_token || !isSupabaseConfigured()) return false;
-        const baseUrl = normalizeSupabaseUrl(syncMeta.url);
-        const res = await fetch(`${baseUrl}/auth/v1/token?grant_type=refresh_token`, {
-          method: 'POST',
-          headers: supabaseHeaders(false),
-          body: JSON.stringify({ refresh_token: syncMeta.session.refresh_token }),
-        });
-        if (!res.ok) {
-          syncMeta.session = null;
-          saveSyncMeta();
-          return false;
-        }
-        const json = await res.json();
-        syncMeta.session = {
-          access_token: json.access_token,
-          refresh_token: json.refresh_token,
-          expires_at: json.expires_at || (Math.floor(Date.now() / 1000) + (json.expires_in || 3600)),
-          user: json.user ? { id: json.user.id, email: json.user.email } : syncMeta.session.user,
-        };
-        saveSyncMeta();
-        return true;
+        if (sbRefreshInFlight) return sbRefreshInFlight;
+        const usedRefreshToken = syncMeta.session.refresh_token;
+        sbRefreshInFlight = (async () => {
+          try {
+            const baseUrl = normalizeSupabaseUrl(syncMeta.url);
+            const res = await fetch(`${baseUrl}/auth/v1/token?grant_type=refresh_token`, {
+              method: 'POST',
+              headers: supabaseHeaders(false),
+              body: JSON.stringify({ refresh_token: usedRefreshToken }),
+            });
+            if (!res.ok) {
+              if ((res.status === 400 || res.status === 401 || res.status === 403)
+                && syncMeta.session?.refresh_token === usedRefreshToken) {
+                syncMeta.session = null;
+                saveSyncMeta();
+              }
+              return false;
+            }
+            const json = await res.json();
+            syncMeta.session = {
+              access_token: json.access_token,
+              refresh_token: json.refresh_token,
+              expires_at: json.expires_at || (Math.floor(Date.now() / 1000) + (json.expires_in || 3600)),
+              user: json.user ? { id: json.user.id, email: json.user.email } : syncMeta.session.user,
+            };
+            saveSyncMeta();
+            return true;
+          } finally {
+            sbRefreshInFlight = null;
+          }
+        })();
+        return sbRefreshInFlight;
       }
 
       async function sbFetch(path, options = {}, retryOn401 = true) {
@@ -4592,12 +4903,18 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             const toSub = t.type === 'transfer' ? sanitizeSubAcc(toAcc, t.toSubaccountId) : null;
             const cat = t.type !== 'transfer' ? sanitizeCat(t.categoryId) : null;
             const scat = t.type !== 'transfer' ? sanitizeSubCat(cat, t.subcategoryId) : null;
+            const cleanSplits = (t.type !== 'transfer' && Array.isArray(t.splits) && t.splits.length >= 2)
+              ? t.splits.map(sp => {
+                  const sc = sanitizeCat(sp.categoryId);
+                  return { ...sp, categoryId: sc, subcategoryId: sanitizeSubCat(sc, sp.subcategoryId) };
+                })
+              : null;
             return {
               id: t.id,
               user_id: userId,
               type: t.type,
               date: t.date,
-              amount: Number(t.amount) || 0,
+              amount: Math.max(0.01, Math.round((Number(t.amount) || 0.01) * 100) / 100),
               description: t.description,
               account_id: acc,
               subaccount_id: sub,
@@ -4605,7 +4922,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               to_subaccount_id: toSub,
               category_id: cat,
               subcategory_id: scat,
-              note: encodeNoteForSupabase(t.note, t.status, t.sourceApp, t.type !== 'transfer' ? t.splits : null),
+              note: encodeNoteForSupabase(t.note, t.status, t.sourceApp, cleanSplits),
               updated_at: t.updatedAt || fallbackTs,
             };
           }),
@@ -4672,7 +4989,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             id: 'cfg_notif_settings',
             user_id: userId,
             type: 'transfer',
-            date: todayISO(),
+            date: '1970-01-01',
             amount: 0.01,
             description: 'Impostazioni notifiche e regole carte',
             account_id: null,
@@ -4686,6 +5003,25 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           });
         }
 
+        if (typeof widgetPresets !== 'undefined' && widgetPresets && widgetPresets.updatedAt) {
+          transactions.push({
+            id: 'cfg_widget_presets',
+            user_id: userId,
+            type: 'transfer',
+            date: '1970-01-01',
+            amount: 0.01,
+            description: 'Configurazione pulsanti rapidi widget',
+            account_id: null,
+            subaccount_id: null,
+            to_account_id: null,
+            to_subaccount_id: null,
+            category_id: null,
+            subcategory_id: null,
+            note: `[[WIDGET_PRESETS|${encodeURIComponent(JSON.stringify(widgetPresets))}]]`,
+            updated_at: widgetPresets.updatedAt || fallbackTs,
+          });
+        }
+
         return { accounts, subaccounts, categories, subcategories, budgets, transactions };
       }
 
@@ -4696,6 +5032,13 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           try {
             const p = JSON.parse(decodeURIComponent(notifMatch[1]));
             return { isNotifSettings: true, notifSettingsPayload: p };
+          } catch (_) {}
+        }
+        const widgetMatch = s.match(/\[\[WIDGET_PRESETS\|([^\]]*)\]\]/);
+        if (widgetMatch && widgetMatch[1]) {
+          try {
+            const p = JSON.parse(decodeURIComponent(widgetMatch[1]));
+            return { isWidgetPresets: true, widgetPresetsPayload: p };
           } catch (_) {}
         }
         const ruleMatch = s.match(/\[\[REGOLA_GIROCONTO\|([^\]]*)\]\]/);
@@ -4815,10 +5158,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const mappedScheduled = [];
         const mappedRules = [];
         let mappedNotifSettings = null;
+        let mappedWidgetPresets = null;
         for (const t of transactions) {
           const decoded = decodeNoteFromSupabase(t.note);
           if (decoded.isNotifSettings && decoded.notifSettingsPayload) {
             mappedNotifSettings = decoded.notifSettingsPayload;
+            continue;
+          }
+          if (decoded.isWidgetPresets && decoded.widgetPresetsPayload) {
+            mappedWidgetPresets = decoded.widgetPresetsPayload;
             continue;
           }
           if (decoded.isRule && decoded.rulePayload) {
@@ -4913,6 +5261,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           scheduled: mappedScheduled,
           rules: mappedRules,
           notifSettings: mappedNotifSettings,
+          widgetPresets: mappedWidgetPresets,
         };
       }
 
@@ -4942,7 +5291,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           if (tombTs && lt <= tombTs) continue;
           const r = byId.get(l.id);
           if (!r) {
-            if (lastSyncMs > 0 && l.id !== 'cfg_notif_settings' && lt <= lastSyncMs) {
+            if (lastSyncMs > 0 && l.id !== 'cfg_notif_settings' && l.id !== 'cfg_widget_presets' && lt <= lastSyncMs) {
               // Row existed before our last successful sync and is now gone from Supabase -> deleted remotely!
               continue;
             }
@@ -4986,6 +5335,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         try {
           const userId = syncMeta.session.user.id;
           const tables = ['transactions', 'budgets', 'subcategories', 'categories', 'subaccounts', 'accounts'];
+          const syncStartedAtISO = nowISO();
+          const syncStartedMs = Date.parse(syncStartedAtISO) || Date.now();
 
           if (mode === 'push-overwrite') {
             // Child-before-parent delete, then full parent-before-child upload
@@ -5005,6 +5356,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             await sbUpsert('transactions', rows.transactions);
 
             syncMeta.deletedIds = emptyDeletedIds();
+            syncMeta.recentTombstones = emptyRecentTombstones();
           } else if (mode === 'pull-overwrite') {
             const [accounts, subaccounts, categories, subcategories, budgets, transactions] = await Promise.all([
               sbSelectAll('accounts', 'sort_order.asc,id.asc'),
@@ -5022,10 +5374,12 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             data.scheduled = rebuilt.scheduled || [];
             data.rules = rebuilt.rules || [];
             if (rebuilt.notifSettings) applyNotifSettingsSnapshot(rebuilt.notifSettings);
+            if (rebuilt.widgetPresets) applyWidgetPresetsSnapshot(rebuilt.widgetPresets);
             ui.expandedAccounts = new Set(data.accounts.map(a => a.id));
             syncMeta.deletedIds = emptyDeletedIds();
             syncMeta.recentTombstones = emptyRecentTombstones();
             saveDataLocal(data);
+            syncDailyStatsSnapshotToAndroid();
           } else {
             // Bidirectional LWW merge with safe delete snapshotting & multi-device delete propagation
             const flushedDeleted = {};
@@ -5114,7 +5468,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             await sbUpsert('budgets', mBud.toPush);
             await sbUpsert('transactions', mTx.toPush);
 
-            // 4. Commit merged snapshot locally
+            // 4. Commit merged snapshot locally while preserving any in-flight local mutations created during network I/O
             const rebuilt = fromRelationalRows({
               accounts: mAcc.merged,
               subaccounts: mSubAcc.merged,
@@ -5123,13 +5477,35 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               budgets: mBud.merged,
               transactions: mTx.merged,
             });
+            const mergeInFlight = (rebuiltList, currentList) => {
+              const byId = new Map(rebuiltList.map(item => [item.id, item]));
+              let hadInFlight = false;
+              for (const cur of currentList || []) {
+                const curTs = Date.parse(cur.updatedAt || 0) || 0;
+                if (curTs > syncStartedMs) {
+                  const prev = byId.get(cur.id);
+                  const prevTs = prev ? (Date.parse(prev.updatedAt || 0) || 0) : 0;
+                  if (!prev || curTs > prevTs) {
+                    byId.set(cur.id, cur);
+                    hadInFlight = true;
+                  }
+                }
+              }
+              if (hadInFlight) syncRuntime.pendingResync = true;
+              return Array.from(byId.values());
+            };
             data.accounts = rebuilt.accounts;
             data.categories = rebuilt.categories;
             data.budgets = rebuilt.budgets;
-            data.transactions = rebuilt.transactions;
-            data.scheduled = rebuilt.scheduled || [];
-            data.rules = rebuilt.rules || [];
-            if (rebuilt.notifSettings) applyNotifSettingsSnapshot(rebuilt.notifSettings);
+            data.transactions = mergeInFlight(rebuilt.transactions, data.transactions);
+            data.scheduled = mergeInFlight(rebuilt.scheduled || [], data.scheduled);
+            data.rules = mergeInFlight(rebuilt.rules || [], data.rules);
+            if (rebuilt.notifSettings && (Date.parse(notifSettings.updatedAt || 0) || 0) <= syncStartedMs) {
+              applyNotifSettingsSnapshot(rebuilt.notifSettings);
+            }
+            if (rebuilt.widgetPresets && (Date.parse(widgetPresets.updatedAt || 0) || 0) <= syncStartedMs) {
+              applyWidgetPresetsSnapshot(rebuilt.widgetPresets);
+            }
             for (const a of data.accounts) ui.expandedAccounts.add(a.id);
 
             // Only clear the IDs we actually flushed — keep any deletions made while this sync was in flight!
@@ -5138,9 +5514,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               syncMeta.deletedIds[tbl] = (syncMeta.deletedIds[tbl] || []).filter(id => !flushedSet.has(id));
             }
             saveDataLocal(data);
+            syncDailyStatsSnapshotToAndroid();
           }
 
-          syncMeta.lastSyncAt = nowISO();
+          syncMeta.lastSyncAt = syncStartedAtISO;
           saveSyncMeta();
           syncRuntime.status = 'synced';
           syncRuntime.lastError = null;
@@ -5186,6 +5563,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         try {
           localStorage.setItem(OVERVIEW_HIDE_NUMBERS_KEY, ui.overviewHideNumbers ? '1' : '0');
         } catch (_) {}
+        syncDailyStatsSnapshotToAndroid();
       }
 
       // =========================================================================
@@ -6013,11 +6391,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         let running = hasCatFilter ? 0 : (initialNetWorth + undatedDelta);
         let idx = 0;
-        if (hasCatFilter && filterStartISO) {
+        if (filterStartISO) {
           while (idx < sortedDates.length && sortedDates[idx] < filterStartISO) {
+            if (!hasCatFilter) {
+              running += dailyDeltas.get(sortedDates[idx]);
+            }
             idx++;
           }
         }
+        const openingValue = Math.round(running * 100) / 100;
         const points = sampleDates.map(d => {
           while (idx < sortedDates.length && sortedDates[idx] <= d) {
             if (!hasCatFilter || !customDateMatcher || customDateMatcher(sortedDates[idx])) {
@@ -6031,7 +6413,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const values = points.map(p => p.value);
         const minValue = Math.min(...values);
         const maxValue = Math.max(...values);
-        const startValue = points[0]?.value ?? 0;
+        const startValue = filterStartISO ? openingValue : (points[0]?.value ?? 0);
         const endValue = points[points.length - 1]?.value ?? 0;
         const delta = Math.round((endValue - startValue) * 100) / 100;
         const deltaPct = Math.abs(startValue) >= 0.01 ? (delta / Math.abs(startValue)) * 100 : null;
@@ -6398,7 +6780,13 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
       modalRoot.addEventListener('click', (e) => { if (e.target === modalRoot) closeModal(); });
       window.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && !modalRoot.classList.contains('hidden')) closeModal();
+        if (e.key !== 'Escape') return;
+        const subPickerOv = document.getElementById('subpicker-overlay');
+        if (subPickerOv && !subPickerOv.classList.contains('hidden')) {
+          if (typeof closeSubaccountPicker === 'function') closeSubaccountPicker();
+          return;
+        }
+        if (!modalRoot.classList.contains('hidden')) closeModal();
       });
 
       // =========================================================================
@@ -6643,6 +7031,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       }
 
       function recordLearnedRule(description, kind, categoryId, subcategoryId) {
+        if (isDemoMode) return;
         if (!categoryId || (kind !== 'expense' && kind !== 'income')) return;
         const sig = merchantSignature(description);
         if (!sig || sig.length < 3) return;
@@ -6825,6 +7214,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       }
 
       function recordLearnedSubaccountRule(description, accountId, subaccountId) {
+        if (isDemoMode) return;
         if (!accountId || !subaccountId) return;
         const sig = merchantSignature(description);
         if (!sig || sig.length < 3) return;
@@ -7202,7 +7592,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const cleanup = (str) => {
           let s = String(str || '').replace(/[\u00A0\u202F\u2007\u2009]/g, ' ').trim();
           // BBVA Italia quirk: writes "in data <MERCHANT>" (mistranslation of Spanish "en <MERCHANT>")
-          s = s.replace(/^data\s+(?=[a-zA-ZÀ-ÿ])/i, '');
+          s = s.replace(/^data\s+(?=[a-zA-Z0-9À-ÿ])/i, '');
           // Strip trailing "effettuato/eseguito con la tua carta ..."
           s = s.replace(/\b(?:effettuat[oa]|eseguit[oa]|autorizzat[oa]|pagat[oa])?\s*con\s+(?:la\s+tua\s+|il\s+tuo\s+)?carta\b.*$/i, '');
           // Strip card brand + masked digits (Google Wallet / Apple Pay / bank alerts)
@@ -7417,11 +7807,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const combined = [title, text, subText].filter(Boolean).join(' — ');
         if (!combined) return null;
 
-        // Extract euro amount
-        const amtRe = /(?:(?:€|eur|euro)\s*([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?))|(?:([0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)\s*(?:€|eur|euro))/i;
-        const m = combined.match(amtRe);
+        // Strip trailing/leading "saldo disponibile/contabile/residuo <amount>" clauses before matching transaction amount
+        const withoutBalance = combined.replace(/\bsaldo\s+(?:disponibile|contabile|residuo|attuale)[^.,;\n]*?(?:(?:€|eur|euro)[\s\u00A0\u202F]*[+\-−]?[\s\u00A0\u202F]*[\d.,]+|[+\-−]?[\s\u00A0\u202F]*[\d.,]+[\s\u00A0\u202F]*(?:€|eur|euro))/gi, ' ');
+        const amtSearchText = withoutBalance.trim() ? withoutBalance : combined;
+
+        // Extract euro amount (supports ungrouped 4+ digits like "€ 1234,56" and signed amounts like "€ -18,50")
+        const amtRe = /(?:(?:€|eur|euro)[\s\u00A0\u202F]*[+\-−]?[\s\u00A0\u202F]*(\d{1,3}(?:[.\s\u00A0\u202F]\d{3})+(?:,\d{1,2})?|\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?![\d.,]))|(?:[+\-−]?[\s\u00A0\u202F]*(\d{1,3}(?:[.\s\u00A0\u202F]\d{3})+(?:,\d{1,2})?|\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?![\d.,])[\s\u00A0\u202F]*(?:€|eur|euro))/i;
+        const m = amtSearchText.match(amtRe) || combined.match(amtRe);
         if (!m) return null;
-        const amount = parseAmount(m[1] || m[2]);
+        const amount = Math.abs(parseAmount(m[1] || m[2]));
         if (!Number.isFinite(amount) || amount <= 0) return null;
 
         const lower = combined.toLowerCase();
@@ -7457,6 +7851,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           note: '',
           status: 'pending',
           sourceApp: appName,
+          sourceNotifId: raw.id ? String(raw.id) : '',
           updatedAt: nowISO(),
         };
       }
@@ -7473,7 +7868,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       }
 
       function ingestCapturedNotifications(rawItems, opts = {}) {
-        const { showNotice = true, allowDuplicate = false } = opts;
+        const { showNotice = true, allowDuplicate = false, skipRender = false } = opts;
         if (!Array.isArray(rawItems) || rawItems.length === 0) return 0;
 
         const extractNumTokens = (s) => (String(s || '').match(/\d+/g) || []).join('|');
@@ -7484,15 +7879,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           const tx = parseBankNotification(raw);
           if (!tx) continue;
 
-          // Deduplicate against existing pending transactions on same day + amount + similar merchant,
-          // while preserving distinct numbered items (e.g. Gara 124 vs Gara 125 for the same €24 amount)
+          // Deduplicate against BOTH pending and posted transactions on same day + amount + similar merchant
           if (!allowDuplicate) {
             const isDirect = Boolean(raw && raw.isDirectIntent);
             const sig = merchantSignature(tx.description);
             const txNums = extractNumTokens(`${tx.description} ${tx.note || ''}`);
             const dup = data.transactions.some(existing => {
-              if (!isPendingTx(existing)) return false;
+              if (tx.sourceNotifId && existing.sourceNotifId && existing.sourceNotifId === tx.sourceNotifId) return true;
               if (existing.date !== tx.date) return false;
+              if (existing.type !== tx.type) return false;
               if (Math.abs((Number(existing.amount) || 0) - tx.amount) >= 0.005) return false;
               const exNums = extractNumTokens(`${existing.description} ${existing.note || ''}`);
               if (txNums && exNums && txNums !== exNums) return false;
@@ -7513,7 +7908,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         if (added > 0) {
           persistData();
-          render();
+          if (!skipRender) render();
           if (showNotice) {
             if (added === 1 && lastAdded) {
               const sign = lastAdded.type === 'income' ? '+' : '-';
@@ -7526,26 +7921,57 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return added;
       }
 
-      function drainAndroidNotificationQueue(showNotice = true) {
+      function drainAndroidNotificationQueue(showNotice = true, opts = {}) {
         if (isDemoMode) return 0;
         try {
-          if (!window.AndroidBridge || !window.AndroidBridge.popPendingCapturedNotifications) return 0;
-          const raw = window.AndroidBridge.popPendingCapturedNotifications();
+          if (!window.AndroidBridge) return 0;
+          const usePeekAck = typeof window.AndroidBridge.peekCapturedNotifications === 'function'
+            && typeof window.AndroidBridge.ackCapturedNotifications === 'function';
+          const raw = usePeekAck
+            ? window.AndroidBridge.peekCapturedNotifications()
+            : (typeof window.AndroidBridge.popPendingCapturedNotifications === 'function'
+              ? window.AndroidBridge.popPendingCapturedNotifications()
+              : '[]');
           if (!raw || raw === '[]') return 0;
           const items = JSON.parse(raw);
-          return ingestCapturedNotifications(items, { showNotice });
+          if (!Array.isArray(items) || items.length === 0) return 0;
+          const added = ingestCapturedNotifications(items, { showNotice, skipRender: Boolean(opts.skipRender) });
+          if (usePeekAck) {
+            const ids = items.map(x => x && x.id).filter(Boolean);
+            window.AndroidBridge.ackCapturedNotifications(JSON.stringify(ids));
+          }
+          return added;
         } catch (_) {
           return 0;
         }
+      }
+
+      function isTransactionReadyToPost(tx) {
+        if (!tx) return false;
+        if (!tx.accountId || !tx.subaccountId || !getSubaccount(tx.accountId, tx.subaccountId)) return false;
+        if (tx.type === 'transfer') {
+          if (!tx.toAccountId || !tx.toSubaccountId || !getSubaccount(tx.toAccountId, tx.toSubaccountId)) return false;
+          if (tx.accountId === tx.toAccountId && tx.subaccountId === tx.toSubaccountId) return false;
+          return true;
+        }
+        if (isSplitTx(tx)) {
+          const sum = Math.round(tx.splits.reduce((s, sp) => s + (Number(sp.amount) || 0), 0) * 100) / 100;
+          if (Math.abs(sum - (Number(tx.amount) || 0)) >= 0.01) return false;
+          return tx.splits.every(sp => {
+            const c = sp.categoryId ? getCategory(sp.categoryId) : null;
+            return Boolean(c && c.kind === tx.type && (Number(sp.amount) || 0) > 0);
+          });
+        }
+        const cat = tx.categoryId ? getCategory(tx.categoryId) : null;
+        return Boolean(cat && cat.kind === tx.type);
       }
 
       function confirmPendingTransaction(txId) {
         const tx = data.transactions.find(t => t.id === txId);
         if (!tx || !isPendingTx(tx)) return;
 
-        // Every posted movement must belong to a valid subaccount and (for expense/income) a valid category
-        const needsCat = tx.type !== 'transfer' && (!tx.categoryId || !getCategory(tx.categoryId));
-        if (!tx.accountId || !tx.subaccountId || !getSubaccount(tx.accountId, tx.subaccountId) || needsCat) {
+        // Every posted movement must pass full subaccount, category, and transfer-destination validation
+        if (!isTransactionReadyToPost(tx)) {
           openTransactionModal(tx, tx.type, { confirmPending: true });
           return;
         }
@@ -7575,9 +8001,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
       }
 
       function confirmAllReadyPending() {
-        const ready = getPendingTransactions().filter(tx => tx.accountId && tx.subaccountId && getSubaccount(tx.accountId, tx.subaccountId));
+        const ready = getPendingTransactions().filter(isTransactionReadyToPost);
         if (ready.length === 0) {
-          showToast('Assegna prima un sottoconto ai movimenti in sospeso', 'error');
+          showToast('Assegna prima sottoconto e categoria (o destinazione) ai movimenti in sospeso', 'error');
           return;
         }
         const ts = nowISO();
@@ -7784,16 +8210,21 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 val = c.getElementsByTagName('v')[0]?.textContent ?? '';
               } else {
                 const raw = c.getElementsByTagName('v')[0]?.textContent ?? '';
-                if (raw !== '' && !Number.isNaN(Number(raw)) && dateStyleIndices.has(styleIdx)) {
-                  val = excelSerialToISO(Number(raw)) || raw;
+                if (raw !== '' && !Number.isNaN(Number(raw))) {
+                  const numVal = Number(raw);
+                  if (dateStyleIndices.has(styleIdx)) {
+                    val = excelSerialToISO(numVal) || raw;
+                  } else {
+                    val = numVal;
+                  }
                 } else {
                   val = raw;
                 }
               }
-              cells[colIdx] = String(val ?? '').trim();
+              cells[colIdx] = typeof val === 'number' ? val : String(val ?? '').trim();
             }
             for (let i = 0; i < cells.length; i++) if (cells[i] === undefined) cells[i] = '';
-            if (cells.some(x => x !== '')) rows.push(cells);
+            if (cells.some(x => x !== '' && x !== null && x !== undefined)) rows.push(cells);
           }
           return rows;
         };
@@ -7975,7 +8406,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         let bestRowScore = -1;
 
         const kwDate = /\b(data|date|operazione|contabile|valuta|giorno)\b/i;
-        const kwDesc = /\b(descrizione|causale|dettagli|dettaglio|esercente|beneficiario|description|merchant|oggetto|note|nota|annotazioni)\b/i;
+        const kwDesc = /\b(descrizione|causale|dettagli|dettaglio|esercente|beneficiario|description|merchant|oggetto)\b/i;
+        const kwNote = /\b(note|nota|annotazioni|commento|commenti)\b/i;
         const kwAmount = /\b(importo|amount|totale|valore|euro|eur|ammontare)\b/i;
         const kwDebit = /\b(dare|uscite|uscita|addebito|addebiti|spese|debit)\b/i;
         const kwCredit = /\b(avere|entrate|entrata|accredito|accrediti|credit)\b/i;
@@ -7995,7 +8427,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             const c = String(cell || '').trim();
             if (!c || parseFlexibleDate(c) || (/^[+-]?\d+[.,]\d+$/.test(c))) continue;
             if (kwDate.test(c)) score += 3;
-            if (kwDesc.test(c)) score += 3;
+            if (kwDesc.test(c) || kwNote.test(c)) score += 3;
             if (kwAmount.test(c)) score += 3;
             if (kwType.test(c)) score += 2;
             if (kwSubAcc.test(c) || kwAcc.test(c)) score += 3;
@@ -8018,6 +8450,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         let typeCol = -1;
         let descCol = -1;
         let extraDescCol = -1;
+        let noteCol = -1;
         let amountCol = -1;
         let debitCol = -1;
         let creditCol = -1;
@@ -8119,7 +8552,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           else if (kwCredit.test(h) && creditCol < 0) creditCol = claim(idx);
         });
 
-        // 7. Description & Notes
+        // 7. Description & Notes (prefer primary Descrizione before Note)
         headers.forEach((rawH, idx) => {
           if (claimed.has(idx)) return;
           const h = canonImportKey(rawH);
@@ -8128,6 +8561,18 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             else if (extraDescCol < 0) extraDescCol = claim(idx);
           }
         });
+        headers.forEach((rawH, idx) => {
+          if (claimed.has(idx)) return;
+          const h = canonImportKey(rawH);
+          if (kwNote.test(h)) {
+            if (noteCol < 0) noteCol = claim(idx);
+            else if (descCol < 0) descCol = claim(idx);
+          }
+        });
+        if (descCol < 0 && noteCol >= 0) {
+          descCol = noteCol;
+          noteCol = -1;
+        }
 
         // Fallback heuristics on sample rows when headers are non-standard
         if (dateCol < 0) {
@@ -8179,6 +8624,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           typeCol,
           descCol,
           extraDescCol,
+          noteCol,
           amountMode,
           amountCol,
           debitCol,
@@ -8386,14 +8832,29 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           return { hasCat: false, isNew: false, catId: null, scatId: null, label: 'Senza categoria → Da contabilizzare' };
         };
 
+        const existingDupIndex = new Map();
+        const rebuildExistingDupIndex = () => {
+          existingDupIndex.clear();
+          for (const t of data.transactions) {
+            const key = `${t.type}|${t.date}|${Math.round((Number(t.amount) || 0) * 100)}`;
+            let bucket = existingDupIndex.get(key);
+            if (!bucket) {
+              bucket = [];
+              existingDupIndex.set(key, bucket);
+            }
+            bucket.push({ tx: t, normDesc: t.type === 'transfer' ? '' : normalizeMerchant(t.description) });
+          }
+        };
+        rebuildExistingDupIndex();
+
         const isDuplicateExistingTx = (it) => {
+          const key = `${it.type}|${it.date}|${Math.round((Number(it.amount) || 0) * 100)}`;
+          const bucket = existingDupIndex.get(key);
+          if (!bucket || bucket.length === 0) return false;
           const srcInfo = resolvePreviewAccountLabel(it, false);
           if (it.type === 'transfer') {
             const dstInfo = resolvePreviewAccountLabel(it, true);
-            return data.transactions.some(t =>
-              t.type === 'transfer' &&
-              t.date === it.date &&
-              Math.abs((Number(t.amount) || 0) - it.amount) < 0.005 &&
+            return bucket.some(({ tx: t }) =>
               (!srcInfo.accId || t.accountId === srcInfo.accId) &&
               (!srcInfo.subId || t.subaccountId === srcInfo.subId) &&
               (!dstInfo.accId || t.toAccountId === dstInfo.accId) &&
@@ -8401,13 +8862,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             );
           }
           const normDesc = normalizeMerchant(it.description);
-          return data.transactions.some(t =>
-            t.date === it.date &&
-            t.type === it.type &&
-            Math.abs((Number(t.amount) || 0) - it.amount) < 0.005 &&
+          return bucket.some(({ tx: t, normDesc: tNorm }) =>
             (!srcInfo.accId || t.accountId === srcInfo.accId) &&
             (!srcInfo.subId || !t.subaccountId || t.subaccountId === srcInfo.subId) &&
-            normalizeMerchant(t.description) === normDesc
+            tNorm === normDesc
           );
         };
 
@@ -8452,6 +8910,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
             const mainDesc = m.descCol >= 0 ? String(row[m.descCol] || '').trim() : '';
             const extraDesc = m.extraDescCol >= 0 ? String(row[m.extraDescCol] || '').trim() : '';
+            const rawNote = m.noteCol >= 0 ? String(row[m.noteCol] || '').trim() : '';
             const userDesc = extraDesc && !mainDesc.toLowerCase().includes(extraDesc.toLowerCase())
               ? `${mainDesc} — ${extraDesc}`.replace(/^ — | — $/g, '')
               : (mainDesc || extraDesc);
@@ -8480,9 +8939,6 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             }
 
             if (type === 'transfer') {
-              // On two-row mirrored transfers:
-              // - negative row (-X): main account is FROM (source), contropartita is TO (destination)
-              // - positive row (+X): main account is TO (destination), contropartita is FROM (source)
               const rawSign = signedVal < 0 ? -1 : 1;
               let fromAcc = rawAcc;
               let fromSub = rawSub;
@@ -8514,6 +8970,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 rawCat: '',
                 rawScat: '',
                 userDesc,
+                rawNote,
               });
             } else {
               parsedDrafts.push({
@@ -8529,6 +8986,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 rawCat,
                 rawScat,
                 userDesc,
+                rawNote,
               });
             }
           });
@@ -8564,6 +9022,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               consumedPos.add(hit);
               mergedTwinNegSet.add(neg);
               if (!neg.userDesc && hit.userDesc) neg.userDesc = hit.userDesc;
+              if (!neg.rawNote && hit.rawNote) neg.rawNote = hit.rawNote;
               mergedTwinsCount++;
             }
           }
@@ -8583,6 +9042,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               consumedPos.add(hit);
               mergedTwinNegSet.add(neg);
               if (!neg.userDesc && hit.userDesc) neg.userDesc = hit.userDesc;
+              if (!neg.rawNote && hit.rawNote) neg.rawNote = hit.rawNote;
               mergedTwinsCount++;
             }
           }
@@ -8605,6 +9065,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               neg.toAcc = hit.toAcc;
               neg.toSub = hit.toSub;
               if (!neg.userDesc && hit.userDesc) neg.userDesc = hit.userDesc;
+              if (!neg.rawNote && hit.rawNote) neg.rawNote = hit.rawNote;
               mergedTwinsCount++;
             }
           }
@@ -8654,6 +9115,9 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             return tok;
           };
 
+          // Memoize smart category & subaccount suggestions per merchant signature across the batch
+          const catSugMemo = new Map();
+          const subSugMemo = new Map();
           const items = [];
           for (const d of parsedDrafts) {
             if (d.type === 'transfer' && d.rawSign > 0 && consumedPos.has(d)) {
@@ -8677,11 +9141,24 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
             let sugCat = null;
             let sugSub = null;
+            const descSig = d.userDesc ? merchantSignature(d.userDesc) : '';
             if (d.type !== 'transfer' && !catToken && d.userDesc) {
-              sugCat = suggestCategorySmart(d.userDesc, d.type);
+              const cKey = `${d.type}|${descSig || d.userDesc.toLowerCase()}`;
+              if (catSugMemo.has(cKey)) {
+                sugCat = catSugMemo.get(cKey);
+              } else {
+                sugCat = suggestCategorySmart(d.userDesc, d.type);
+                catSugMemo.set(cKey, sugCat);
+              }
             }
             if (!hasAccColumns && st.accountId && d.userDesc) {
-              sugSub = suggestSubaccountFromHistory(d.userDesc, st.accountId);
+              const sKey = `${st.accountId}|${descSig || d.userDesc.toLowerCase()}`;
+              if (subSugMemo.has(sKey)) {
+                sugSub = subSugMemo.get(sKey);
+              } else {
+                sugSub = suggestSubaccountFromHistory(d.userDesc, st.accountId);
+                subSugMemo.set(sKey, sugSub);
+              }
             }
 
             const itemObj = {
@@ -8689,6 +9166,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               selected: true,
               date: d.date,
               description: fallbackDesc,
+              note: d.rawNote || '',
               hasExplicitDesc: Boolean(d.userDesc),
               type: d.type,
               amount: d.amount,
@@ -8715,7 +9193,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           st.accountResolutions = nextAccRes;
           st.categoryResolutions = nextCatRes;
 
-          // Evaluate duplicate flags against existing transactions
+          // Evaluate duplicate flags against existing transactions in O(1)
+          rebuildExistingDupIndex();
           for (const it of items) {
             it.isDuplicate = isDuplicateExistingTx(it);
             if (it.isDuplicate) it.selected = false;
@@ -9576,7 +10055,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                     toAccountId: dstPair.accountId,
                     toSubaccountId: dstPair.subaccountId,
                     status: 'posted',
-                    note: '',
+                    note: it.note || '',
                     updatedAt: ts,
                   });
                   importedPostedCount++;
@@ -9607,7 +10086,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                     subcategoryId: hasValidCat ? (catPair.subcategoryId || null) : null,
                     status,
                     sourceApp: status === 'pending' ? 'Import Excel' : '',
-                    note: '',
+                    note: it.note || '',
                     updatedAt: ts,
                   });
 
@@ -10082,7 +10561,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         let categoryId = '';
         let subcategoryId = '';
         if (type !== 'transfer') {
-          const catSug = suggestCategorySmart(desc, type, [transcript]);
+          const catSug = suggestCategorySmart(desc, type) || suggestCategorySmart(transcript, type);
           if (catSug) {
             categoryId = catSug.categoryId || '';
             subcategoryId = catSug.subcategoryId || '';
@@ -10094,8 +10573,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           let bestHist = null;
           for (const acc of data.accounts || []) {
             if (!acc.subaccounts || acc.subaccounts.length === 0) continue;
+            // Skip single-subaccount shortcut so 1-subaccount accounts (e.g. Contanti) don't hijack history matches
+            if (acc.subaccounts.length === 1) continue;
             const cand = suggestSubaccountFromHistory(desc, acc.id);
-            if (cand && cand.confidence >= 0.7 && (!bestHist || cand.confidence > bestHist.confidence)) {
+            if (cand && cand.confidence >= 70 && (!bestHist || cand.confidence > bestHist.confidence)) {
               bestHist = { accountId: acc.id, subaccountId: cand.subaccountId, confidence: cand.confidence };
             }
           }
@@ -13133,9 +13614,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         years.sort((a, b) => b.localeCompare(a));
         const pendingAll = getPendingTransactions();
         const parseFilterAmount = (raw) => {
-          const s = String(raw == null ? '' : raw).trim().replace(/[€\s]/g, '').replace(',', '.');
-          if (!s) return NaN;
-          const n = Number(s);
+          const n = parseAmount(raw);
           return Number.isFinite(n) ? Math.abs(n) : NaN;
         };
         const computeTxFiltered = () => {
@@ -13333,8 +13812,18 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           </div>
         `;
 
-        const renderTxResultsArea = () => {
+        const TX_PAGE_SIZE = 80;
+        let txRenderLimit = TX_PAGE_SIZE;
+        let lastFilteredList = [];
+        const isDesktopBp = () => typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(min-width: 768px)').matches;
+
+        const renderTxResultsArea = ({ resetLimit = false } = {}) => {
+          if (resetLimit) txRenderLimit = TX_PAGE_SIZE;
           const { filtered, sumIn, sumOut } = computeTxFiltered();
+          lastFilteredList = filtered;
+          const visibleSlice = filtered.slice(0, txRenderLimit);
+          const remainingCount = Math.max(0, filtered.length - visibleSlice.length);
+          const desktopMode = isDesktopBp();
           const hideNums = isPrivacyMasked();
           const existingIds = new Set(data.transactions.map(t => t.id));
           for (const sid of Array.from(ui.txSelectedIds)) {
@@ -13419,8 +13908,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                     <button type="button" id="empty-new-tx" class="btn-primary px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer">+ Nuovo movimento</button>
                   `}
                 </div>
-              ` : `
-                <div class="hidden md:block overflow-x-auto">
+              ` : desktopMode ? `
+                <div class="overflow-x-auto">
                   <table class="w-full text-left border-collapse">
                     <thead>
                       <tr class="border-b border-[var(--border)] bg-[var(--content)] text-xs text-[var(--muted-foreground)]">
@@ -13438,7 +13927,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                       </tr>
                     </thead>
                     <tbody class="divide-y divide-[var(--card-border)] text-sm">
-                      ${filtered.map(tx => {
+                      ${visibleSlice.map(tx => {
                         const isTransfer = tx.type === 'transfer';
                         const isIncome = tx.type === 'income';
                         const pending = isPendingTx(tx);
@@ -13522,88 +14011,133 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                     </tbody>
                   </table>
                 </div>
-
-                <div class="md:hidden divide-y divide-[var(--card-border)] px-3.5">
-                  ${filtered.map(tx => renderTransactionRowCompact(tx, { accountFilter: ui.txAccountFilters, selectMode: selMode, isSelected: selMode && ui.txSelectedIds.has(tx.id) })).join('')}
+              ` : `
+                <div class="divide-y divide-[var(--card-border)] px-3.5">
+                  ${visibleSlice.map(tx => renderTransactionRowCompact(tx, { accountFilter: ui.txAccountFilters, selectMode: selMode, isSelected: selMode && ui.txSelectedIds.has(tx.id) })).join('')}
                 </div>
               `}
+              ${remainingCount > 0 ? `
+                <div class="p-3 border-t border-[var(--card-border)] text-center">
+                  <button type="button" id="btn-tx-load-more" class="btn-secondary px-4 py-2 rounded-lg text-xs sm:text-sm font-medium cursor-pointer">
+                    Mostra altri ${Math.min(TX_PAGE_SIZE, remainingCount)} movimenti (${remainingCount} rimanenti)
+                  </button>
+                </div>
+              ` : ''}
             </div>
           `;
 
-          const toggleSelectId = (id) => {
-            if (!id) return;
-            if (ui.txSelectedIds.has(id)) ui.txSelectedIds.delete(id);
-            else ui.txSelectedIds.add(id);
-            renderTxResultsArea();
-          };
-          const toggleSelectAllVisible = () => {
-            if (allVisibleSelected) {
-              for (const tx of filtered) ui.txSelectedIds.delete(tx.id);
-            } else {
-              for (const tx of filtered) ui.txSelectedIds.add(tx.id);
-            }
-            renderTxResultsArea();
-          };
+          if (!selMode) {
+            attachTxLongPressHandlers(resultsArea);
+          }
+        };
 
-          resultsArea.querySelector('#btn-tx-select-mode')?.addEventListener('click', () => {
+        // Single delegated event handler on resultsArea (avoids binding thousands of per-row listeners)
+        const resultsHost = container.querySelector('#tx-results-area');
+        resultsHost?.addEventListener('click', (e) => {
+          const t = e.target;
+          if (!t || !t.closest) return;
+          if (t.closest('#btn-tx-load-more')) {
+            txRenderLimit += TX_PAGE_SIZE;
+            renderTxResultsArea();
+            return;
+          }
+          if (t.closest('#btn-tx-select-mode')) {
             ui.txSelectMode = !ui.txSelectMode;
             if (!ui.txSelectMode) ui.txSelectedIds.clear();
             renderTxResultsArea();
-          });
-          resultsArea.querySelector('#btn-tx-select-all')?.addEventListener('click', toggleSelectAllVisible);
-          resultsArea.querySelector('#tx-select-all-cb')?.addEventListener('change', toggleSelectAllVisible);
-          resultsArea.querySelector('#btn-tx-bulk-cancel')?.addEventListener('click', () => {
+            return;
+          }
+          if (t.closest('#btn-tx-select-all')) {
+            const visSel = lastFilteredList.filter(x => ui.txSelectedIds.has(x.id)).length;
+            if (lastFilteredList.length > 0 && visSel === lastFilteredList.length) {
+              for (const x of lastFilteredList) ui.txSelectedIds.delete(x.id);
+            } else {
+              for (const x of lastFilteredList) ui.txSelectedIds.add(x.id);
+            }
+            renderTxResultsArea();
+            return;
+          }
+          if (t.closest('#btn-tx-bulk-cancel')) {
             ui.txSelectMode = false;
             ui.txSelectedIds.clear();
             renderTxResultsArea();
-          });
-          resultsArea.querySelector('#btn-tx-bulk-dup')?.addEventListener('click', () => {
+            return;
+          }
+          if (t.closest('#btn-tx-bulk-dup')) {
             confirmBulkDuplicateTransactions(ui.txSelectedIds);
-          });
-          resultsArea.querySelector('#btn-tx-bulk-del')?.addEventListener('click', () => {
+            return;
+          }
+          if (t.closest('#btn-tx-bulk-del')) {
             confirmBulkDeleteTransactions(ui.txSelectedIds);
-          });
-          resultsArea.querySelectorAll('[data-tx-select-cb]').forEach(cb => {
-            cb.addEventListener('click', (e) => e.stopPropagation());
-            cb.addEventListener('change', () => toggleSelectId(cb.getAttribute('data-tx-select-cb')));
-          });
-          resultsArea.querySelectorAll('[data-tx-select-row]').forEach(row => {
-            row.addEventListener('click', () => toggleSelectId(row.getAttribute('data-tx-select-row')));
-          });
-
-          resultsArea.querySelector('#empty-goto-notif')?.addEventListener('click', () => {
+            return;
+          }
+          if (t.closest('#empty-goto-notif')) {
             ui.lastMainView = 'transactions';
             ui.view = 'settings';
             ui.settingsTab = 'notifications';
             render();
             window.scrollTo(0, 0);
-          });
-          resultsArea.querySelector('#empty-new-tx')?.addEventListener('click', () => openTransactionModal());
-          if (!selMode) {
-            resultsArea.querySelectorAll('[data-open-tx]').forEach(row => {
-              row.addEventListener('click', () => {
-                const tx = data.transactions.find(t => t.id === row.getAttribute('data-open-tx'));
-                if (tx) openTransactionModal(tx, tx.type, { confirmPending: isPendingTx(tx) });
-              });
-            });
-            resultsArea.querySelectorAll('[data-edit-tx]').forEach(btn => {
-              btn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const tx = data.transactions.find(t => t.id === btn.getAttribute('data-edit-tx'));
-                if (tx) openTransactionModal(tx, tx.type, { confirmPending: isPendingTx(tx) });
-              });
-            });
-            resultsArea.querySelectorAll('[data-del-tx]').forEach(btn => {
-              btn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                confirmDeleteTransaction(btn.getAttribute('data-del-tx'));
-              });
-            });
-            attachTxLongPressHandlers(resultsArea);
+            return;
           }
-        };
+          if (t.closest('#empty-new-tx')) {
+            openTransactionModal();
+            return;
+          }
+          const editBtn = t.closest('[data-edit-tx]');
+          if (editBtn) {
+            e.stopPropagation();
+            const tx = data.transactions.find(x => x.id === editBtn.getAttribute('data-edit-tx'));
+            if (tx) openTransactionModal(tx, tx.type, { confirmPending: isPendingTx(tx) });
+            return;
+          }
+          const delBtn = t.closest('[data-del-tx]');
+          if (delBtn) {
+            e.stopPropagation();
+            confirmDeleteTransaction(delBtn.getAttribute('data-del-tx'));
+            return;
+          }
+          if (t.closest('[data-tx-select-cb]')) return;
+          const selRow = t.closest('[data-tx-select-row]');
+          if (selRow) {
+            const id = selRow.getAttribute('data-tx-select-row');
+            if (id) {
+              if (ui.txSelectedIds.has(id)) ui.txSelectedIds.delete(id);
+              else ui.txSelectedIds.add(id);
+              renderTxResultsArea();
+            }
+            return;
+          }
+          const openRow = t.closest('[data-open-tx]');
+          if (openRow && !ui.txSelectMode) {
+            const tx = data.transactions.find(x => x.id === openRow.getAttribute('data-open-tx'));
+            if (tx) openTransactionModal(tx, tx.type, { confirmPending: isPendingTx(tx) });
+          }
+        });
 
-        renderTxResultsArea();
+        resultsHost?.addEventListener('change', (e) => {
+          const t = e.target;
+          if (!t) return;
+          if (t.id === 'tx-select-all-cb') {
+            const visSel = lastFilteredList.filter(x => ui.txSelectedIds.has(x.id)).length;
+            if (lastFilteredList.length > 0 && visSel === lastFilteredList.length) {
+              for (const x of lastFilteredList) ui.txSelectedIds.delete(x.id);
+            } else {
+              for (const x of lastFilteredList) ui.txSelectedIds.add(x.id);
+            }
+            renderTxResultsArea();
+            return;
+          }
+          if (t.hasAttribute && t.hasAttribute('data-tx-select-cb')) {
+            const id = t.getAttribute('data-tx-select-cb');
+            if (id) {
+              if (ui.txSelectedIds.has(id)) ui.txSelectedIds.delete(id);
+              else ui.txSelectedIds.add(id);
+              renderTxResultsArea();
+            }
+          }
+        });
+
+        renderTxResultsArea({ resetLimit: true });
 
         container.querySelectorAll('[data-tx-status]').forEach(btn => {
           btn.addEventListener('click', () => {
@@ -13611,10 +14145,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             render();
           });
         });
+        let txSearchTimer = null;
         const searchEl = container.querySelector('#tx-search');
         searchEl?.addEventListener('input', (e) => {
           ui.txSearch = e.target.value;
-          renderTxResultsArea();
+          if (txSearchTimer) clearTimeout(txSearchTimer);
+          txSearchTimer = setTimeout(() => {
+            txSearchTimer = null;
+            renderTxResultsArea({ resetLimit: true });
+          }, 120);
         });
         container.querySelector('#btn-import-statement')?.addEventListener('click', () => openStatementImportModal());
         container.querySelector('#btn-tx-share-csv')?.addEventListener('click', () => {
@@ -13736,11 +14275,14 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
       }
 
-      function addMonthsISO(isoDate, months) {
+      function addMonthsISO(isoDate, months, anchorDay = null) {
         const [y, m, d] = String(isoDate || todayISO()).split('-').map(Number);
+        const desiredDay = (Number.isFinite(Number(anchorDay)) && Number(anchorDay) >= 1 && Number(anchorDay) <= 31)
+          ? Number(anchorDay)
+          : (d || 1);
         const target = new Date(y, (m || 1) - 1 + months, 1);
         const maxDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
-        const clampedDay = Math.min(d || 1, maxDay);
+        const clampedDay = Math.min(desiredDay, maxDay);
         return `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
       }
 
@@ -13796,7 +14338,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return out;
       }
 
-      function snapToValidSpreadDate(isoDate, spreadMode, spreadDayOfMonth = null) {
+      function snapToValidSpreadDate(isoDate, spreadMode, spreadDayOfMonth = null, opts = {}) {
+        const { allowPast = false } = opts;
         let cur = String(isoDate || todayISO());
         if (spreadMode === 'monthly_workdays' || spreadMode === 'yearly_workdays') {
           for (let i = 0; i < 4; i++) {
@@ -13807,9 +14350,17 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           }
         } else if (spreadMode === 'yearly_monthly_day' && spreadDayOfMonth) {
           const [y, m] = cur.split('-').map(Number);
+          const targetDay = Math.max(1, Math.min(31, Number(spreadDayOfMonth) || 1));
           const maxDay = new Date(y, m, 0).getDate();
-          const day = Math.max(1, Math.min(maxDay, Number(spreadDayOfMonth) || 1));
-          return `${y}-${String(m).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+          const day = Math.min(maxDay, targetDay);
+          const cand = `${y}-${String(m).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+          if (!allowPast && cand < cur) {
+            const nextFirst = new Date(y, m, 1);
+            const nextMax = new Date(nextFirst.getFullYear(), nextFirst.getMonth() + 1, 0).getDate();
+            const nextDay = Math.min(nextMax, targetDay);
+            return `${nextFirst.getFullYear()}-${String(nextFirst.getMonth() + 1).padStart(2, '0')}-${String(nextDay).padStart(2, '0')}`;
+          }
+          return cand;
         }
         return cur;
       }
@@ -13856,22 +14407,23 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         }
         if (mode === 'yearly_monthly_day') {
           const [y, m, d] = String(dateISO || todayISO()).split('-').map(Number);
-          const targetDay = Number(rec?.spreadDayOfMonth) || d || 1;
+          const targetDay = Number(rec?.spreadDayOfMonth) || Number(rec?.anchorDay) || d || 1;
           const nextFirst = new Date(y, (m || 1), 1);
           const maxDay = new Date(nextFirst.getFullYear(), nextFirst.getMonth() + 1, 0).getDate();
           const clamped = Math.max(1, Math.min(maxDay, targetDay));
           return `${nextFirst.getFullYear()}-${String(nextFirst.getMonth() + 1).padStart(2, '0')}-${String(clamped).padStart(2, '0')}`;
         }
+        const anchorDay = rec?.anchorDay || null;
         if (frequency === 'once') return null;
         if (frequency === 'daily') return addDaysISO(dateISO, 1);
         if (frequency === 'weekly') return addDaysISO(dateISO, 7);
         if (frequency === 'biweekly') return addDaysISO(dateISO, 14);
-        if (frequency === 'monthly') return addMonthsISO(dateISO, 1);
-        if (frequency === 'bimonthly') return addMonthsISO(dateISO, 2);
-        if (frequency === 'quarterly') return addMonthsISO(dateISO, 3);
-        if (frequency === 'semiannual') return addMonthsISO(dateISO, 6);
-        if (frequency === 'yearly') return addMonthsISO(dateISO, 12);
-        return addMonthsISO(dateISO, 1);
+        if (frequency === 'monthly') return addMonthsISO(dateISO, 1, anchorDay);
+        if (frequency === 'bimonthly') return addMonthsISO(dateISO, 2, anchorDay);
+        if (frequency === 'quarterly') return addMonthsISO(dateISO, 3, anchorDay);
+        if (frequency === 'semiannual') return addMonthsISO(dateISO, 6, anchorDay);
+        if (frequency === 'yearly') return addMonthsISO(dateISO, 12, anchorDay);
+        return addMonthsISO(dateISO, 1, anchorDay);
       }
 
       function daysUntilISO(dateISO) {
@@ -13885,7 +14437,6 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
       function createTxFromScheduled(rec, occurrenceDate) {
         const ts = nowISO();
-        const status = rec.autoPost ? 'posted' : 'pending';
         const occAmount = computeSpreadOccurrenceAmount(rec, occurrenceDate);
         const tx = {
           id: uid('tx'),
@@ -13896,8 +14447,8 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           accountId: rec.accountId || null,
           subaccountId: rec.subaccountId || null,
           note: rec.note || '',
-          status,
-          sourceApp: status === 'pending' ? 'Programmato' : '',
+          status: 'pending',
+          sourceApp: '',
           updatedAt: ts,
         };
         if (rec.type === 'transfer') {
@@ -13907,10 +14458,17 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           tx.categoryId = rec.categoryId || null;
           tx.subcategoryId = rec.subcategoryId || null;
         }
+        const canPost = Boolean(rec.autoPost && isTransactionReadyToPost(tx));
+        tx.status = canPost ? 'posted' : 'pending';
+        tx.sourceApp = canPost ? '' : 'Programmato';
         return tx;
       }
 
       function advanceScheduledAfterRun(rec, ranDate) {
+        if (!rec.anchorDay && rec.spreadMode === 'none' && ranDate) {
+          const parsedDay = parseInt(String(ranDate).split('-')[2], 10);
+          if (Number.isFinite(parsedDay) && parsedDay >= 1 && parsedDay <= 31) rec.anchorDay = parsedDay;
+        }
         rec.lastRunDate = ranDate;
         const next = computeNextScheduledDate(ranDate, rec.frequency, rec);
         if (!next || (rec.endDate && next > rec.endDate)) {
@@ -13921,13 +14479,14 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         rec.updatedAt = nowISO();
       }
 
-      function sendScheduledReminderNotification(rec, tx, occDate) {
+      function sendScheduledReminderNotification(rec, tx, occDate, extraCount = 0, totalAmt = 0) {
         if (isDemoMode || !rec || !rec.notifyOnDue) return;
         const typeLabel = rec.type === 'transfer' ? 'Giroconto programmato' : rec.type === 'income' ? 'Entrata programmata' : 'Spesa programmata';
         const statusLabel = tx && tx.status === 'pending' ? 'In "Da contabilizzare"' : 'Contabilizzato';
-        const amtStr = fmtCurrency(tx ? tx.amount : rec.amount);
         const title = `Promemoria: ${rec.description || typeLabel}`;
-        const body = `${typeLabel} · ${amtStr} (${fmtDate(occDate)}) · ${statusLabel}`;
+        const body = extraCount > 1
+          ? `${extraCount} occorrenze generate (${fmtCurrency(totalAmt)}) fino al ${fmtDate(occDate)} · ${statusLabel}`
+          : `${typeLabel} · ${fmtCurrency(tx ? tx.amount : rec.amount)} (${fmtDate(occDate)}) · ${statusLabel}`;
         try {
           if (window.AndroidBridge && typeof window.AndroidBridge.notifyScheduledReminder === 'function') {
             window.AndroidBridge.notifyScheduledReminder(title, body);
@@ -13952,10 +14511,13 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         for (const rec of list) {
           if (!rec.active || !rec.nextDate) continue;
-          // Guard against huge catch-up loops (higher cap for daily/workday spread rules)
           const isDailySpread = rec.spreadMode === 'monthly_workdays' || rec.spreadMode === 'monthly_alldays' || rec.spreadMode === 'yearly_alldays' || rec.spreadMode === 'yearly_workdays';
-          const maxCatchUp = isDailySpread ? 45 : 12;
+          const maxCatchUp = isDailySpread ? 370 : 24;
           let safety = 0;
+          let recGeneratedCount = 0;
+          let recGeneratedTotal = 0;
+          let lastTx = null;
+          let lastOccDate = '';
           while (rec.active && rec.nextDate && rec.nextDate <= today && safety < maxCatchUp) {
             if (rec.endDate && rec.nextDate > rec.endDate) {
               rec.active = false;
@@ -13963,18 +14525,21 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               break;
             }
             const occDate = rec.nextDate;
-            // Avoid duplicate generation if same rule date already ran
             if (rec.lastRunDate !== occDate) {
               const tx = createTxFromScheduled(rec, occDate);
               data.transactions.unshift(tx);
               if (tx.status === 'pending') generatedPending++;
               else generatedPosted++;
-              if (rec.notifyOnDue) {
-                sendScheduledReminderNotification(rec, tx, occDate);
-              }
+              recGeneratedCount++;
+              recGeneratedTotal = Math.round((recGeneratedTotal + (Number(tx.amount) || 0)) * 100) / 100;
+              lastTx = tx;
+              lastOccDate = occDate;
             }
             advanceScheduledAfterRun(rec, occDate);
             safety++;
+          }
+          if (rec.notifyOnDue && recGeneratedCount > 0 && lastTx) {
+            sendScheduledReminderNotification(rec, lastTx, lastOccDate, recGeneratedCount, recGeneratedTotal);
           }
         }
 
@@ -14387,8 +14952,12 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           inpAmount.addEventListener('input', updateSpreadPreview);
           inpNextDate.addEventListener('change', () => {
             if (selSpread.value === 'yearly_monthly_day' && inpNextDate.value) {
-              const d = parseInt(inpNextDate.value.split('-')[2], 10);
-              if (Number.isFinite(d)) inpSpreadDay.value = String(d);
+              const [ny, nm, nd] = inpNextDate.value.split('-').map(Number);
+              const curSpreadDay = parseInt(inpSpreadDay.value, 10) || 1;
+              const maxInMonth = new Date(ny, nm, 0).getDate();
+              if (Number.isFinite(nd) && !(nd === maxInMonth && curSpreadDay > maxInMonth)) {
+                inpSpreadDay.value = String(nd);
+              }
             }
             updateSpreadPreview();
           });
@@ -14452,7 +15021,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             let nextDate = inpNextDate.value;
             if (!nextDate) return showError('Seleziona la prossima data di scadenza.');
             if (spreadMode === 'monthly_workdays' || spreadMode === 'yearly_workdays' || spreadMode === 'yearly_monthly_day') {
-              nextDate = snapToValidSpreadDate(nextDate, spreadMode, spreadDayOfMonth);
+              nextDate = snapToValidSpreadDate(nextDate, spreadMode, spreadDayOfMonth, { allowPast: isEdit });
             }
             const effectiveFreq = (spreadMode === 'monthly_workdays' || spreadMode === 'monthly_alldays' || spreadMode === 'yearly_alldays' || spreadMode === 'yearly_workdays')
               ? 'daily'
@@ -14464,6 +15033,15 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
             const src = parseKey(selSub.value);
             if (!src.accountId || !src.subaccountId) return showError('Seleziona un sottoconto.');
+
+            const autoPost = panel.querySelector('#sc-mode').value === 'posted';
+            if (state.type !== 'transfer' && autoPost && !selCat.value) {
+              return showError('Seleziona una categoria per contabilizzare automaticamente (oppure scegli "Da contabilizzare").');
+            }
+
+            const anchorDay = spreadMode === 'yearly_monthly_day'
+              ? spreadDayOfMonth
+              : (parseInt(nextDate.split('-')[2], 10) || 1);
 
             const payload = {
               id: isEdit ? existingRec.id : uid('rec'),
@@ -14479,10 +15057,11 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               frequency: effectiveFreq,
               spreadMode,
               spreadDayOfMonth,
+              anchorDay,
               nextDate,
               endDate,
               active: isEdit ? existingRec.active !== false : true,
-              autoPost: panel.querySelector('#sc-mode').value === 'posted',
+              autoPost,
               notifyOnDue: Boolean(panel.querySelector('#sc-notify-due')?.checked),
               lastRunDate: isEdit ? (existingRec.lastRunDate || '') : '',
               note: panel.querySelector('#sc-note').value.trim(),
@@ -15330,95 +15909,110 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
       const GS_SELECT_NATIVE_VAL_DESC = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
 
+      let isEnhancingSelects = false;
+      let gsSelectObserverRafId = 0;
+
       function enhanceSelectPickers(root = document) {
         if (!root || !root.querySelectorAll) return;
-        const selects = root.querySelectorAll('select:not([data-native-select])');
-        selects.forEach(sel => {
-          if (sel._gsPickerBtn && sel._gsPickerBtn.isConnected) {
-            updateSelectPickerTrigger(sel);
-            return;
-          }
+        if ((root === document || root.id === 'main-content') && gsSelectObserverRafId) {
+          cancelAnimationFrame(gsSelectObserverRafId);
+          gsSelectObserverRafId = 0;
+          gsSelectObserverQueued = false;
+        }
+        isEnhancingSelects = true;
+        try {
+          const selects = root.querySelectorAll('select:not([data-native-select])');
+          selects.forEach(sel => {
+            if (sel._gsPickerBtn && sel._gsPickerBtn.isConnected) {
+              updateSelectPickerTrigger(sel);
+              return;
+            }
 
-          // Preserve layout & sizing classes from original <select>
-          const origClasses = Array.from(sel.classList);
-          const layoutClasses = origClasses.filter(c =>
-            /^(w-|sm:w-|flex-|min-w-|max-w-|sm:col-span-|md:col-span-|lg:col-span-|shrink-0|self-)/.test(c)
-          );
-          const padClasses = origClasses.filter(c => /^(p-|px-|py-)/.test(c));
-          const textClasses = origClasses.filter(c => /^(text-xs|text-sm|sm:text-sm|text-base)$/.test(c));
-          sel._gsTextCls = textClasses.length > 0 ? textClasses.join(' ') : 'text-xs sm:text-sm';
+            // Preserve layout & sizing classes from original <select>
+            const origClasses = Array.from(sel.classList);
+            const layoutClasses = origClasses.filter(c =>
+              /^(w-|sm:w-|flex-|min-w-|max-w-|sm:col-span-|md:col-span-|lg:col-span-|shrink-0|self-)/.test(c)
+            );
+            const padClasses = origClasses.filter(c => /^(p-|px-|py-)/.test(c));
+            const textClasses = origClasses.filter(c => /^(text-xs|text-sm|sm:text-sm|text-base)$/.test(c));
+            sel._gsTextCls = textClasses.length > 0 ? textClasses.join(' ') : 'text-xs sm:text-sm';
 
-          // Avoid native browser validation errors on hidden required selects
-          if (sel.hasAttribute('required')) {
-            sel.removeAttribute('required');
-            sel.dataset.gsWasRequired = '1';
-          }
+            // Avoid native browser validation errors on hidden required selects
+            if (sel.hasAttribute('required')) {
+              sel.removeAttribute('required');
+              sel.dataset.gsWasRequired = '1';
+            }
 
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.setAttribute('data-gs-select-trigger', '1');
-          btn.className = [
-            'input-field',
-            'rounded-lg',
-            'flex',
-            'items-center',
-            'justify-between',
-            'gap-2',
-            'text-left',
-            'cursor-pointer',
-            'min-w-0',
-            ...(layoutClasses.length > 0 ? layoutClasses : ['w-full']),
-            ...(padClasses.length > 0 ? padClasses : ['px-3', 'py-2']),
-          ].join(' ');
-          btn.innerHTML = `
-            <span data-gs-picker-label class="flex items-center min-w-0 flex-1 overflow-hidden"></span>
-            <svg class="w-3.5 h-3.5 shrink-0 text-[var(--muted-foreground)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-          `;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.setAttribute('data-gs-select-trigger', '1');
+            btn.className = [
+              'input-field',
+              'rounded-lg',
+              'flex',
+              'items-center',
+              'justify-between',
+              'gap-2',
+              'text-left',
+              'cursor-pointer',
+              'min-w-0',
+              ...(layoutClasses.length > 0 ? layoutClasses : ['w-full']),
+              ...(padClasses.length > 0 ? padClasses : ['px-3', 'py-2']),
+            ].join(' ');
+            btn.innerHTML = `
+              <span data-gs-picker-label class="flex items-center min-w-0 flex-1 overflow-hidden"></span>
+              <svg class="w-3.5 h-3.5 shrink-0 text-[var(--muted-foreground)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            `;
 
-          sel.classList.add('hidden');
-          sel.insertAdjacentElement('afterend', btn);
-          sel._gsPickerBtn = btn;
+            sel.classList.add('hidden');
+            sel.insertAdjacentElement('afterend', btn);
+            sel._gsPickerBtn = btn;
 
-          btn.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            openGenericSelectPickerOverlay(sel);
-          });
-
-          // Hook .value setter so programmatic updates (suggestions, voice, etc.) refresh the colored trigger immediately
-          if (GS_SELECT_NATIVE_VAL_DESC && GS_SELECT_NATIVE_VAL_DESC.set && GS_SELECT_NATIVE_VAL_DESC.get && !sel._gsValueHooked) {
-            sel._gsValueHooked = true;
-            Object.defineProperty(sel, 'value', {
-              configurable: true,
-              get() { return GS_SELECT_NATIVE_VAL_DESC.get.call(this); },
-              set(v) {
-                GS_SELECT_NATIVE_VAL_DESC.set.call(this, v);
-                updateSelectPickerTrigger(this);
-              },
+            btn.addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              openGenericSelectPickerOverlay(sel);
             });
-          }
 
-          sel.addEventListener('change', () => updateSelectPickerTrigger(sel));
-          updateSelectPickerTrigger(sel);
-        });
+            // Hook .value setter so programmatic updates (suggestions, voice, etc.) refresh the colored trigger immediately
+            if (GS_SELECT_NATIVE_VAL_DESC && GS_SELECT_NATIVE_VAL_DESC.set && GS_SELECT_NATIVE_VAL_DESC.get && !sel._gsValueHooked) {
+              sel._gsValueHooked = true;
+              Object.defineProperty(sel, 'value', {
+                configurable: true,
+                get() { return GS_SELECT_NATIVE_VAL_DESC.get.call(this); },
+                set(v) {
+                  GS_SELECT_NATIVE_VAL_DESC.set.call(this, v);
+                  updateSelectPickerTrigger(this);
+                },
+              });
+            }
+
+            sel.addEventListener('change', () => updateSelectPickerTrigger(sel));
+            updateSelectPickerTrigger(sel);
+          });
+        } finally {
+          isEnhancingSelects = false;
+        }
       }
 
       let gsSelectObserverQueued = false;
       function scheduleEnhanceSelectPickers() {
-        if (gsSelectObserverQueued) return;
+        if (gsSelectObserverQueued || isEnhancingSelects) return;
         gsSelectObserverQueued = true;
-        requestAnimationFrame(() => {
+        gsSelectObserverRafId = requestAnimationFrame(() => {
           gsSelectObserverQueued = false;
+          gsSelectObserverRafId = 0;
           const mainEl = document.getElementById('main-content');
           const modEl = document.getElementById('modal-panel');
           if (mainEl) enhanceSelectPickers(mainEl);
-          if (modEl) enhanceSelectPickers(modEl);
+          if (modEl && !modalRoot.classList.contains('hidden')) enhanceSelectPickers(modEl);
         });
       }
 
       function initSelectPickerObserver() {
         if (typeof MutationObserver === 'undefined') return;
         const obs = new MutationObserver((mutations) => {
+          if (isEnhancingSelects) return;
           for (const m of mutations) {
             if (m.target && m.target.tagName === 'SELECT') {
               scheduleEnhanceSelectPickers();
@@ -15426,7 +16020,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             }
             if (m.addedNodes && m.addedNodes.length > 0) {
               for (const node of m.addedNodes) {
-                if (node.nodeType === 1 && (node.tagName === 'SELECT' || node.querySelector?.('select'))) {
+                if (node.nodeType === 1 && !node.hasAttribute('data-gs-select-trigger') && (node.tagName === 'SELECT' || node.querySelector?.('select:not([data-native-select])'))) {
                   scheduleEnhanceSelectPickers();
                   return;
                 }
@@ -15500,6 +16094,12 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           if (sourceB.pairKey === destC.pairKey) {
             return { status: 'invalid', reason: 'Il conto B (origine) e il conto C (destinazione) coincidono', currentBalance: 0, reserveBalance: 0, combinedBalance: 0, targetAmount: targetSum, neededAmount: 0, plannedTransfers: [] };
           }
+          if (groupA.some(p => p.pairKey === sourceB.pairKey)) {
+            return { status: 'invalid', reason: 'Il conto B (origine) non può far parte del gruppo A', currentBalance: 0, reserveBalance: 0, combinedBalance: 0, targetAmount: targetSum, neededAmount: 0, plannedTransfers: [] };
+          }
+          if (groupA.some(p => p.pairKey === destC.pairKey)) {
+            return { status: 'invalid', reason: 'Il conto C (copertura) non deve far parte del gruppo A', currentBalance: 0, reserveBalance: 0, combinedBalance: 0, targetAmount: targetSum, neededAmount: 0, plannedTransfers: [] };
+          }
 
           const sumA = roundMoney2(groupA.reduce((s, p) => s + getRulePairBalance(p.pairKey, balances), 0));
           const balC = roundMoney2(getRulePairBalance(destC.pairKey, balances));
@@ -15561,14 +16161,19 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         // kind === 'cap_sweep' (Tetto massimo / Svuotamento eccedenza)
         const monitored = (rule.monitoredPairKeys || []).map(parseRulePairKey).filter(Boolean);
+        const monitoredSet = new Set(monitored.map(p => p.pairKey));
         const maxAmount = Math.max(0, roundMoney2(Number(rule.maxAmount) || 0));
         if (monitored.length === 0) {
           return { status: 'invalid', reason: 'Nessun sottoconto monitorato valido', currentBalance: 0, targetAmount: maxAmount, neededAmount: 0, plannedTransfers: [] };
         }
         const totalBalance = roundMoney2(monitored.reduce((sum, p) => sum + getRulePairBalance(p.pairKey, balances), 0));
-        const validAllocs = (rule.allocations || [])
+        const rawAllocs = (rule.allocations || [])
           .map(a => ({ dest: parseRulePairKey(a.pairKey), percent: Number(a.percent) || 0 }))
           .filter(a => a.dest && a.percent > 0);
+        if (rawAllocs.some(a => monitoredSet.has(a.dest.pairKey))) {
+          return { status: 'invalid', reason: 'Una destinazione fa parte dei conti monitorati dal tetto', currentBalance: totalBalance, targetAmount: maxAmount, neededAmount: 0, plannedTransfers: [] };
+        }
+        const validAllocs = rawAllocs;
         if (validAllocs.length === 0) {
           return { status: 'invalid', reason: 'Nessuna destinazione di riallocazione valida', currentBalance: totalBalance, targetAmount: maxAmount, neededAmount: 0, plannedTransfers: [] };
         }
@@ -15705,9 +16310,13 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         }
         rule.nextCheckAt = '';
         let next = rule.nextCheckDate || today;
+        if (!rule.anchorDay && next) {
+          const parsedDay = parseInt(String(next).split('-')[2], 10);
+          if (Number.isFinite(parsedDay) && parsedDay >= 1 && parsedDay <= 31) rule.anchorDay = parsedDay;
+        }
         let guard = 0;
         while (next <= today && guard < 400) {
-          const cand = computeNextScheduledDate(next, rule.frequency || 'daily');
+          const cand = computeNextScheduledDate(next, rule.frequency || 'daily', { anchorDay: rule.anchorDay });
           if (!cand || cand === next) break;
           next = cand;
           guard++;
@@ -15715,10 +16324,28 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         rule.nextCheckDate = next;
       }
 
+      function hasUnconfirmedPendingRuleTransfer(rule) {
+        if (!rule) return false;
+        const autoNote = `Giroconto automatico da regola "${rule.name}"`;
+        return (data.transactions || []).some(tx =>
+          tx.type === 'transfer' &&
+          isPendingTx(tx) &&
+          (tx.ruleId === rule.id || (tx.sourceApp === 'Regola' && (tx.description === rule.name || tx.description?.startsWith(`${rule.name} → `) || tx.note === autoNote)))
+        );
+      }
+
       function executeTransferRule(rule, opts = {}) {
-        const { advanceSchedule = false, execDate = todayISO() } = opts;
-        const evalRes = evaluateTransferRule(rule, computeBalances());
+        const { advanceSchedule = false, execDate = todayISO(), skipIfPendingExists = false } = opts;
         const ts = nowISO();
+        if (skipIfPendingExists && rule.autoPost === false && hasUnconfirmedPendingRuleTransfer(rule)) {
+          rule.lastCheckDate = execDate;
+          if (advanceSchedule || isRuleDueNow(rule, execDate, Date.now()) || rule.frequency === 'hourly') {
+            advanceRuleNextDatePastToday(rule, execDate);
+          }
+          rule.updatedAt = ts;
+          return { evalRes: { status: 'pending_exists', reason: 'Giroconto già in attesa in "Da contabilizzare"', plannedTransfers: [] }, createdCount: 0, movedTotal: 0 };
+        }
+        const evalRes = evaluateTransferRule(rule, computeBalances());
         let createdCount = 0;
         let movedTotal = 0;
 
@@ -15740,6 +16367,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               note: rule.note || `Giroconto automatico da regola "${rule.name}"`,
               status,
               sourceApp: status === 'pending' ? 'Regola' : '',
+              ruleId: rule.id,
               updatedAt: ts,
             };
             data.transactions.unshift(tx);
@@ -15787,7 +16415,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         for (const rule of list) {
           if (!isRuleDueNow(rule, today, nowMs)) continue;
-          const res = executeTransferRule(rule, { advanceSchedule: true, execDate: today });
+          const res = executeTransferRule(rule, { advanceSchedule: true, execDate: today, skipIfPendingExists: true });
           touched = true;
           totalCreated += res.createdCount;
           totalMoved = roundMoney2(totalMoved + res.movedTotal);
@@ -15798,7 +16426,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         if (touched) {
           persistData();
-          if (totalCreated > 0 && notifSettings?.notifyOnRuleExecution !== false) {
+          if (!isDemoMode && totalCreated > 0 && notifSettings?.notifyOnRuleExecution !== false) {
             try {
               const title = executedSummaries.length === 1 ? executedSummaries[0].split(':')[0] : `${executedSummaries.length} regole eseguite`;
               const body = executedSummaries.length === 1
@@ -16414,6 +17042,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 showToast('Il conto B (origine) deve essere diverso dal conto C (copertura)', 'error');
                 return;
               }
+              if (groupAArr.includes(sourcePairKey)) {
+                showToast('Il conto B (origine) non può far parte del gruppo A monitorato', 'error');
+                return;
+              }
               if (groupAArr.includes(reservePairKey)) {
                 showToast('Il conto C (copertura) non deve far parte del gruppo A', 'error');
                 return;
@@ -16467,6 +17099,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               }
               if (sweepSourcePairKey !== '__AUTO__' && cleanAllocs.some(a => a.pairKey === sweepSourcePairKey)) {
                 showToast('Il conto da svuotare non può essere anche tra le destinazioni', 'error');
+                return;
+              }
+              if (cleanAllocs.some(a => monitoredArr.includes(a.pairKey))) {
+                showToast('I conti di destinazione non possono far parte dei conti monitorati dal tetto', 'error');
                 return;
               }
               if (!name) {
@@ -17112,6 +17748,29 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
             icon: `<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>`,
           },
           {
+            id: 'widget',
+            title: 'Widget telefono',
+            subtitle: 'Saldo movimenti della giornata sulla schermata Home e pulsanti rapidi Ped+Bp / Ped',
+            metaHtml: (() => {
+              const p1 = widgetPresets?.presets?.ped_bp;
+              const p2 = widgetPresets?.presets?.ped;
+              const calcNet = (p) => Math.round((p?.items || []).reduce((s, it) => {
+                const a = Number(it.amount) || 0;
+                if (a <= 0) return s;
+                return s + (it.type === 'income' ? a : -a);
+              }, 0) * 100) / 100;
+              const hasAny = (p) => (p?.items || []).some(it => (Number(it.amount) || 0) > 0);
+              const fmtNet = (v) => v > 0.004 ? `+${fmtCurrency(v)}` : (v < -0.004 ? `-${fmtCurrency(Math.abs(v))}` : fmtCurrency(0));
+              const configured = hasAny(p1) || hasAny(p2);
+              const dot = configured ? 'var(--success)' : 'var(--warning)';
+              const txt = configured
+                ? `${p1?.label || 'Ped+Bp'}: ${hasAny(p1) ? fmtNet(calcNet(p1)) : '—'} · ${p2?.label || 'Ped'}: ${hasAny(p2) ? fmtNet(calcNet(p2)) : '—'}`
+                : 'Da configurare (imposta importi, conti e categorie)';
+              return `<span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${dot};"></span><span class="truncate">${esc(txt)}</span></span>`;
+            })(),
+            icon: `<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>`,
+          },
+          {
             id: 'database',
             title: 'Database Supabase',
             subtitle: 'Connessione cloud PostgreSQL, accesso account e script SQL',
@@ -17225,8 +17884,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           `;
 
           container.querySelector('#btn-settings-exit')?.addEventListener('click', () => {
+            isNavigatingBack = true;
             ui.view = ui.lastMainView || 'overview';
             render();
+            isNavigatingBack = false;
             window.scrollTo(0, 0);
           });
 
@@ -17280,8 +17941,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         `;
 
         container.querySelector('#btn-settings-back')?.addEventListener('click', () => {
+          isNavigatingBack = true;
           ui.settingsTab = 'menu';
           render();
+          isNavigatingBack = false;
           window.scrollTo(0, 0);
         });
 
@@ -17290,10 +17953,562 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         else if (ui.settingsTab === 'accounts') renderSettingsAccounts(body);
         else if (ui.settingsTab === 'categories') renderSettingsCategories(body);
         else if (ui.settingsTab === 'notifications') renderSettingsNotifications(body);
+        else if (ui.settingsTab === 'widget') renderSettingsWidget(body);
         else if (ui.settingsTab === 'database') renderSettingsDatabase(body);
         else if (ui.settingsTab === 'logs') renderSettingsLogs(body);
         else if (ui.settingsTab === 'updates') renderSettingsUpdates(body);
         else renderSettingsData(body);
+      }
+
+      function renderSettingsWidget(container) {
+        const draft = JSON.parse(JSON.stringify(widgetPresets.presets || defaultWidgetPresets().presets));
+        const draftCustom = JSON.parse(JSON.stringify(Array.isArray(widgetPresets.customButtons) ? widgetPresets.customButtons : defaultWidgetPresets().customButtons));
+
+        const renderSubOptions = (selectedPair = '') => {
+          const parts = [`<option value="">-- Seleziona conto --</option>`];
+          for (const acc of data.accounts) {
+            const subs = acc.subaccounts || [];
+            if (subs.length === 0) continue;
+            parts.push(`<optgroup label="${esc(acc.name)}">`);
+            for (const sub of subs) {
+              const k = `${acc.id}::${sub.id}`;
+              parts.push(`<option value="${esc(k)}" data-color="${esc(acc.color || '')}" ${k === selectedPair ? 'selected' : ''}>${esc(sub.name)}</option>`);
+            }
+            parts.push(`</optgroup>`);
+          }
+          return parts.join('');
+        };
+
+        const renderCatOptions = (kind = 'expense', selectedCatId = '') => {
+          const cats = data.categories.filter(c => c.kind === kind);
+          const parts = [`<option value="">-- Categoria --</option>`];
+          for (const cat of cats) {
+            parts.push(`<option value="${esc(cat.id)}" data-color="${esc(cat.color || '')}" ${cat.id === selectedCatId ? 'selected' : ''}>${esc(cat.name)}</option>`);
+          }
+          return parts.join('');
+        };
+
+        const renderSubcatOptions = (kind = 'expense', catId = '', selectedSubcatId = '') => {
+          const cat = data.categories.find(c => c.id === catId && c.kind === kind);
+          const subs = cat?.subcategories || [];
+          const parts = [`<option value="">-- Nessuna sottocategoria --</option>`];
+          for (const sc of subs) {
+            parts.push(`<option value="${esc(sc.id)}" data-color="${esc(cat?.color || '')}" ${sc.id === selectedSubcatId ? 'selected' : ''}>${esc(sc.name)}</option>`);
+          }
+          return parts.join('');
+        };
+
+        const readDraftFromDom = () => {
+          for (const key of ['ped_bp', 'ped']) {
+            const card = container.querySelector(`[data-widget-preset="${key}"]`);
+            if (!card) continue;
+            const lblEl = card.querySelector(`[data-wp-label="${key}"]`);
+            if (lblEl) draft[key].label = lblEl.value.trim() || (key === 'ped_bp' ? 'Ped+Bp' : 'Ped');
+            const rows = card.querySelectorAll('[data-wp-item-idx]');
+            const nextItems = [];
+            rows.forEach((row, idx) => {
+              const prevId = draft[key].items[idx]?.id || `wp_${key}_${Date.now()}_${idx}`;
+              const type = row.querySelector('[data-wp-field="type"]')?.value === 'income' ? 'income' : 'expense';
+              const desc = (row.querySelector('[data-wp-field="description"]')?.value || '').trim();
+              const parsedAmt = parseAmount(row.querySelector('[data-wp-field="amount"]')?.value || '');
+              const amt = Number.isFinite(parsedAmt) ? Math.max(0, Math.round(Math.abs(parsedAmt) * 100) / 100) : 0;
+              const pair = row.querySelector('[data-wp-field="account"]')?.value || '';
+              const [accountId, subaccountId] = pair.includes('::') ? pair.split('::') : [null, null];
+              const categoryId = row.querySelector('[data-wp-field="category"]')?.value || null;
+              const subcategoryId = row.querySelector('[data-wp-field="subcategory"]')?.value || null;
+              const status = row.querySelector('[data-wp-field="status"]')?.value === 'pending' ? 'pending' : 'posted';
+              nextItems.push({ id: prevId, type, description: desc, amount: amt, accountId, subaccountId, categoryId, subcategoryId, status });
+            });
+            draft[key].items = nextItems.length > 0 ? nextItems : defaultWidgetPresets().presets[key].items;
+          }
+
+          const customRows = container.querySelectorAll('[data-wcb-idx]');
+          if (customRows.length > 0 || container.querySelector('[data-wcb-section]')) {
+            const nextCustom = [];
+            customRows.forEach((row, idx) => {
+              const prevId = draftCustom[idx]?.id || `wcb_${Date.now()}_${idx}`;
+              const label = (row.querySelector('[data-wcb-field="label"]')?.value || '').trim() || `Spesa ${idx + 1}`;
+              const type = row.querySelector('[data-wcb-field="type"]')?.value === 'income' ? 'income' : 'expense';
+              const desc = (row.querySelector('[data-wcb-field="description"]')?.value || '').trim();
+              const pair = row.querySelector('[data-wcb-field="account"]')?.value || '';
+              const [accountId, subaccountId] = pair.includes('::') ? pair.split('::') : [null, null];
+              const categoryId = row.querySelector('[data-wcb-field="category"]')?.value || null;
+              const subcategoryId = row.querySelector('[data-wcb-field="subcategory"]')?.value || null;
+              const status = row.querySelector('[data-wcb-field="status"]')?.value === 'pending' ? 'pending' : 'posted';
+              nextCustom.push({ id: prevId, label, type, description: desc, accountId, subaccountId, categoryId, subcategoryId, status });
+            });
+            draftCustom.length = 0;
+            draftCustom.push(...nextCustom);
+          }
+        };
+
+        const paint = () => {
+          const today = todayISO();
+          let todayExpense = 0;
+          let todayIncome = 0;
+          let todayCount = 0;
+          for (const tx of data.transactions) {
+            if (tx.date !== today) continue;
+            if (tx.type === 'expense') {
+              todayExpense += Number(tx.amount) || 0;
+              todayCount++;
+            } else if (tx.type === 'income') {
+              todayIncome += Number(tx.amount) || 0;
+              todayCount++;
+            }
+          }
+          const todayNet = Math.round((todayIncome - todayExpense) * 100) / 100;
+          const netColor = isPrivacyMasked() ? '#f8fafc' : (todayNet < -0.004 ? '#f87171' : (todayNet > 0.004 ? '#34d399' : '#f8fafc'));
+          const netFormatted = isPrivacyMasked()
+            ? '€ •••••'
+            : (todayNet > 0.004 ? `+${fmtCurrency(todayNet)}` : (todayNet < -0.004 ? `-${fmtCurrency(Math.abs(todayNet))}` : fmtCurrency(0)));
+
+          const renderPresetCard = (key, titleHint) => {
+            const preset = draft[key];
+            const hasValid = (preset.items || []).some(it => (Number(it.amount) || 0) > 0);
+            const netPreset = Math.round((preset.items || []).reduce((s, it) => {
+              const a = Number(it.amount) || 0;
+              if (a <= 0) return s;
+              return s + (it.type === 'income' ? a : -a);
+            }, 0) * 100) / 100;
+            const netPresetText = !hasValid
+              ? 'Non impostato'
+              : (netPreset > 0.004 ? `+${fmtCurrency(netPreset)}` : (netPreset < -0.004 ? `-${fmtCurrency(Math.abs(netPreset))}` : fmtCurrency(0)));
+            return `
+              <div class="surface-card rounded-xl p-4 space-y-3" data-widget-preset="${key}">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <h3 class="text-sm sm:text-base font-semibold">Pulsante fisso "${esc(preset.label)}"</h3>
+                    <p class="text-xs text-[var(--muted-foreground)]">${esc(titleHint)}</p>
+                  </div>
+                  <span class="text-xs font-semibold px-2.5 py-1 rounded-full surface-subtle tabular-nums">
+                    Effetto al clic: ${netPresetText}
+                  </span>
+                </div>
+
+                <div>
+                  <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Testo sul pulsante del widget</label>
+                  <input type="text" data-wp-label="${key}" value="${esc(preset.label)}" maxlength="18" class="input-field w-full px-3 py-2 rounded-lg text-sm" placeholder="${key === 'ped_bp' ? 'Ped+Bp' : 'Ped'}" />
+                </div>
+
+                <div class="space-y-2.5">
+                  ${preset.items.map((it, idx) => {
+                    const itemType = it.type === 'income' ? 'income' : 'expense';
+                    const pairKey = it.accountId && it.subaccountId ? `${it.accountId}::${it.subaccountId}` : '';
+                    return `
+                      <div class="surface-subtle rounded-lg p-3 space-y-2.5" data-wp-item-idx="${idx}">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="text-xs font-semibold text-[var(--muted-foreground)]">Movimento #${idx + 1} · ${itemType === 'income' ? 'Entrata (+)' : 'Uscita (-)'}</span>
+                          ${preset.items.length > 1 ? `
+                            <button type="button" data-wp-del="${key}:${idx}" class="text-xs font-medium cursor-pointer" style="color: var(--error);">Rimuovi</button>
+                          ` : ''}
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Tipo movimento</label>
+                            <select data-wp-field="type" data-wp-type-row="${key}:${idx}" class="input-field w-full px-3 py-2 rounded-lg text-sm">
+                              <option value="expense" ${itemType === 'expense' ? 'selected' : ''}>Uscita (Spesa -)</option>
+                              <option value="income" ${itemType === 'income' ? 'selected' : ''}>Entrata (+)</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Importo (€)</label>
+                            <input type="text" inputmode="decimal" data-wp-field="amount" value="${it.amount > 0 ? String(it.amount).replace('.', ',') : ''}" class="input-field w-full px-3 py-2 rounded-lg text-sm tabular-nums" placeholder="0,00" />
+                          </div>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Descrizione</label>
+                            <input type="text" data-wp-field="description" value="${esc(it.description || '')}" class="input-field w-full px-3 py-2 rounded-lg text-sm" placeholder="es. Pedaggio / Bp" />
+                          </div>
+                          <div>
+                            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Stato registrazione</label>
+                            <select data-wp-field="status" class="input-field w-full px-3 py-2 rounded-lg text-sm">
+                              <option value="posted" ${it.status !== 'pending' ? 'selected' : ''}>Contabilizzato</option>
+                              <option value="pending" ${it.status === 'pending' ? 'selected' : ''}>Da contabilizzare</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div>
+                          <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Conto / Sottoconto</label>
+                          <select data-wp-field="account" class="input-field w-full px-3 py-2 rounded-lg text-sm">${renderSubOptions(pairKey)}</select>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Categoria (${itemType === 'income' ? 'Entrata' : 'Uscita'})</label>
+                            <select data-wp-field="category" data-wp-cat-row="${key}:${idx}" class="input-field w-full px-3 py-2 rounded-lg text-sm">${renderCatOptions(itemType, it.categoryId || '')}</select>
+                          </div>
+                          <div>
+                            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Sottocategoria</label>
+                            <select data-wp-field="subcategory" class="input-field w-full px-3 py-2 rounded-lg text-sm">${renderSubcatOptions(itemType, it.categoryId || '', it.subcategoryId || '')}</select>
+                          </div>
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+
+                <div>
+                  <button type="button" data-wp-add="${key}" class="btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer">
+                    + Aggiungi un altro movimento a "${esc(preset.label)}"
+                  </button>
+                </div>
+              </div>
+            `;
+          };
+
+          const renderCustomButtonsCard = () => {
+            return `
+              <div class="surface-card rounded-xl p-4 space-y-3" data-wcb-section="1">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <h3 class="text-sm sm:text-base font-semibold">Pulsanti a importo libero (es. Spesa Bp)</h3>
+                    <p class="text-xs text-[var(--muted-foreground)]">Sul widget Home compare il pulsante con il nome scelto: toccandolo si apre subito il tastierino numerico per inserire l'importo e registrare al volo. I primi 4 pulsanti compaiono direttamente sul widget (2 per riga).</p>
+                  </div>
+                  <span class="text-xs font-semibold px-2.5 py-1 rounded-full surface-subtle tabular-nums">
+                    ${draftCustom.length} ${draftCustom.length === 1 ? 'pulsante' : 'pulsanti'}
+                  </span>
+                </div>
+
+                ${draftCustom.length === 0 ? `
+                  <div class="surface-subtle rounded-lg p-3 text-xs text-[var(--muted-foreground)]">
+                    Nessun pulsante a importo libero configurato. Tocca il tasto sotto per crearne uno (es. "Spesa Bp").
+                  </div>
+                ` : `
+                  <div class="space-y-2.5">
+                    ${draftCustom.map((cb, idx) => {
+                      const itemType = cb.type === 'income' ? 'income' : 'expense';
+                      const pairKey = cb.accountId && cb.subaccountId ? `${cb.accountId}::${cb.subaccountId}` : '';
+                      return `
+                        <div class="surface-subtle rounded-lg p-3 space-y-2.5" data-wcb-idx="${idx}">
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="text-xs font-semibold text-[var(--muted-foreground)]">
+                              Pulsante #${idx + 1} · ${itemType === 'income' ? 'Entrata (+)' : 'Uscita (-)'}${idx >= 4 ? ' (oltre i 4 pulsanti visibili sul widget)' : ''}
+                            </span>
+                            <button type="button" data-wcb-del="${idx}" class="text-xs font-medium cursor-pointer" style="color: var(--error);">Elimina</button>
+                          </div>
+                          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Testo pulsante</label>
+                              <input type="text" data-wcb-field="label" value="${esc(cb.label || '')}" maxlength="20" class="input-field w-full px-3 py-2 rounded-lg text-sm" placeholder="es. Spesa Bp" />
+                            </div>
+                            <div>
+                              <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Tipo movimento</label>
+                              <select data-wcb-field="type" data-wcb-type-row="${idx}" class="input-field w-full px-3 py-2 rounded-lg text-sm">
+                                <option value="expense" ${itemType === 'expense' ? 'selected' : ''}>Uscita (Spesa -)</option>
+                                <option value="income" ${itemType === 'income' ? 'selected' : ''}>Entrata (+)</option>
+                              </select>
+                            </div>
+                          </div>
+                          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Descrizione movimento</label>
+                              <input type="text" data-wcb-field="description" value="${esc(cb.description || '')}" class="input-field w-full px-3 py-2 rounded-lg text-sm" placeholder="es. Spesa con Buoni Pasto" />
+                            </div>
+                            <div>
+                              <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Stato registrazione</label>
+                              <select data-wcb-field="status" class="input-field w-full px-3 py-2 rounded-lg text-sm">
+                                <option value="posted" ${cb.status !== 'pending' ? 'selected' : ''}>Contabilizzato</option>
+                                <option value="pending" ${cb.status === 'pending' ? 'selected' : ''}>Da contabilizzare</option>
+                              </select>
+                            </div>
+                          </div>
+                          <div>
+                            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Conto / Sottoconto</label>
+                            <select data-wcb-field="account" class="input-field w-full px-3 py-2 rounded-lg text-sm">${renderSubOptions(pairKey)}</select>
+                          </div>
+                          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Categoria (${itemType === 'income' ? 'Entrata' : 'Uscita'})</label>
+                              <select data-wcb-field="category" data-wcb-cat-row="${idx}" class="input-field w-full px-3 py-2 rounded-lg text-sm">${renderCatOptions(itemType, cb.categoryId || '')}</select>
+                            </div>
+                            <div>
+                              <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Sottocategoria</label>
+                              <select data-wcb-field="subcategory" class="input-field w-full px-3 py-2 rounded-lg text-sm">${renderSubcatOptions(itemType, cb.categoryId || '', cb.subcategoryId || '')}</select>
+                            </div>
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                `}
+
+                <div>
+                  <button type="button" id="btn-wcb-add" class="btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer">
+                    + Crea nuovo pulsante a importo libero
+                  </button>
+                </div>
+              </div>
+            `;
+          };
+
+          const previewCustomRows = [];
+          const visibleCustom = draftCustom.slice(0, 4);
+          for (let i = 0; i < visibleCustom.length; i += 2) {
+            previewCustomRows.push(visibleCustom.slice(i, i + 2));
+          }
+
+          container.innerHTML = `
+            <div class="space-y-4">
+              <div class="surface-card rounded-xl p-4 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 class="text-sm sm:text-base font-semibold">Anteprima widget Home Android</h3>
+                    <p class="text-xs text-[var(--muted-foreground)]">Tocca un pulsante fisso per registrare subito, o un pulsante a importo libero per inserire la cifra</p>
+                  </div>
+                </div>
+
+                <div class="rounded-xl p-4 space-y-2.5" style="background-color: #0f172a; border: 1px solid #334155; color: #f8fafc;">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-semibold" style="color: #94a3b8;">Gestione Spese · Oggi</span>
+                    <span class="text-xs" style="color: #94a3b8;">${todayCount === 1 ? '1 movimento' : `${todayCount} movimenti`}</span>
+                  </div>
+                  <div>
+                    <div class="text-xs" style="color: #cbd5e1;">Saldo movimenti di oggi</div>
+                    <div class="text-2xl font-semibold tabular-nums" style="color: ${netColor};">${netFormatted}</div>
+                  </div>
+                  <div class="grid grid-cols-2 gap-2 pt-1">
+                    <button type="button" id="btn-wp-test-pedbp" class="px-3 py-2 rounded-lg text-sm font-semibold cursor-pointer" style="background-color: #4f46e5; color: #ffffff; border: 1px solid #6366f1;">
+                      ${esc(draft.ped_bp.label || 'Ped+Bp')}
+                    </button>
+                    <button type="button" id="btn-wp-test-ped" class="px-3 py-2 rounded-lg text-sm font-semibold cursor-pointer" style="background-color: #1e293b; color: #f8fafc; border: 1px solid #475569;">
+                      ${esc(draft.ped.label || 'Ped')}
+                    </button>
+                  </div>
+                  ${previewCustomRows.map(pair => `
+                    <div class="grid ${pair.length === 1 ? 'grid-cols-1' : 'grid-cols-2'} gap-2">
+                      ${pair.map(cb => `
+                        <button type="button" data-wcb-preview-btn="${esc(cb.id)}" class="px-3 py-2 rounded-lg text-sm font-semibold cursor-pointer truncate" style="background-color: #1e293b; color: #f8fafc; border: 1px solid #475569;">
+                          ${esc(cb.label || 'Spesa')}
+                        </button>
+                      `).join('')}
+                    </div>
+                  `).join('')}
+                </div>
+
+                <div class="text-xs text-[var(--muted-foreground)]">
+                  <strong>Come aggiungere il widget sul telefono:</strong> tieni premuto su uno spazio vuoto della schermata Home → <strong>Widget</strong> → scegli <strong>Gestione Spese · Oggi</strong>. Puoi anche ridimensionarlo in altezza per mostrare più righe.
+                </div>
+              </div>
+
+              ${renderCustomButtonsCard()}
+              ${renderPresetCard('ped_bp', 'Registra in un solo tocco tutti i movimenti configurati sotto (es. Pedaggio + Bp, sia uscite che entrate)')}
+              ${renderPresetCard('ped', 'Registra in un solo tocco il movimento configurato sotto (es. solo Pedaggio)')}
+
+              <div class="flex flex-wrap items-center justify-end gap-2">
+                <button type="button" id="btn-wp-save" class="btn-primary px-4 py-2.5 rounded-lg text-sm font-semibold cursor-pointer">
+                  Salva configurazione widget
+                </button>
+              </div>
+            </div>
+          `;
+
+          enhanceSelectPickers(container);
+
+          container.querySelector('#btn-wp-test-pedbp')?.addEventListener('click', () => {
+            readDraftFromDom();
+            const norm = normalizeWidgetPresetsObj({ presets: draft, customButtons: draftCustom });
+            widgetPresets.presets = norm.presets;
+            widgetPresets.customButtons = norm.customButtons;
+            saveWidgetPresets({ triggerSync: true, touchTs: true });
+            const added = executeWidgetPreset('ped_bp', todayISO(), { showNotice: true });
+            if (added > 0) paint();
+          });
+
+          container.querySelector('#btn-wp-test-ped')?.addEventListener('click', () => {
+            readDraftFromDom();
+            const norm = normalizeWidgetPresetsObj({ presets: draft, customButtons: draftCustom });
+            widgetPresets.presets = norm.presets;
+            widgetPresets.customButtons = norm.customButtons;
+            saveWidgetPresets({ triggerSync: true, touchTs: true });
+            const added = executeWidgetPreset('ped', todayISO(), { showNotice: true });
+            if (added > 0) paint();
+          });
+
+          container.querySelectorAll('[data-wcb-preview-btn]').forEach(btn => {
+            btn.addEventListener('click', () => {
+              readDraftFromDom();
+              const cbId = btn.getAttribute('data-wcb-preview-btn');
+              const cb = draftCustom.find(x => x.id === cbId);
+              if (!cb) return;
+              const isInc = cb.type === 'income';
+              openModal(`
+                <div class="p-5 space-y-4">
+                  <div class="flex items-center justify-between gap-2">
+                    <h3 class="text-base font-semibold truncate">${esc(cb.label || 'Importo rapido')}</h3>
+                    <button type="button" data-close-modal class="btn-ghost p-1.5 rounded-lg cursor-pointer" aria-label="Chiudi">
+                      <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                    </button>
+                  </div>
+                  <form id="wcb-test-form" class="space-y-4">
+                    <div class="text-xs font-medium" style="color: ${isInc ? 'var(--success)' : 'var(--error)'};">
+                      ${isInc ? 'Entrata (+)' : 'Uscita (Spesa -)'}${cb.description && cb.description !== cb.label ? ` · ${esc(cb.description)}` : ''}
+                    </div>
+                    <div>
+                      <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Importo (€)</label>
+                      <input id="wcb-test-amount" type="text" inputmode="decimal" required placeholder="0,00" class="input-field w-full px-3 py-2.5 rounded-lg text-base text-center tabular-nums" style="font-size: 1.125rem;" />
+                    </div>
+                    <div class="flex items-center justify-end gap-2">
+                      <button type="button" data-close-modal class="btn-secondary px-4 py-2 rounded-lg text-sm font-medium cursor-pointer">Annulla</button>
+                      <button type="submit" class="btn-primary px-4 py-2 rounded-lg text-sm font-semibold cursor-pointer">Registra</button>
+                    </div>
+                  </form>
+                </div>
+              `, (panel) => {
+                const inp = panel.querySelector('#wcb-test-amount');
+                setTimeout(() => inp?.focus(), 60);
+                panel.querySelector('#wcb-test-form')?.addEventListener('submit', (e) => {
+                  e.preventDefault();
+                  const parsedAmt = parseAmount(inp?.value || '');
+                  const amt = Number.isFinite(parsedAmt) ? Math.abs(parsedAmt) : 0;
+                  if (amt <= 0) {
+                    showToast('Inserisci un importo valido maggiore di 0', 'error');
+                    inp?.focus();
+                    return;
+                  }
+                  const norm = normalizeWidgetPresetsObj({ presets: draft, customButtons: draftCustom });
+                  widgetPresets.presets = norm.presets;
+                  widgetPresets.customButtons = norm.customButtons;
+                  saveWidgetPresets({ triggerSync: true, touchTs: true });
+                  closeModal();
+                  const added = executeWidgetCustomButton(cbId, amt, todayISO(), { showNotice: true });
+                  if (added > 0) paint();
+                });
+              }, 'max-w-sm');
+            });
+          });
+
+          container.querySelector('#btn-wcb-add')?.addEventListener('click', () => {
+            readDraftFromDom();
+            draftCustom.push({
+              id: `wcb_${Date.now()}`,
+              label: '',
+              type: 'expense',
+              description: '',
+              accountId: null,
+              subaccountId: null,
+              categoryId: null,
+              subcategoryId: null,
+              status: 'posted',
+            });
+            paint();
+          });
+
+          container.querySelectorAll('[data-wcb-del]').forEach(btn => {
+            btn.addEventListener('click', () => {
+              readDraftFromDom();
+              const idx = parseInt(btn.getAttribute('data-wcb-del'), 10);
+              if (!Number.isNaN(idx) && idx >= 0 && idx < draftCustom.length) {
+                draftCustom.splice(idx, 1);
+                paint();
+              }
+            });
+          });
+
+          container.querySelectorAll('[data-wcb-type-row]').forEach(sel => {
+            sel.addEventListener('change', () => {
+              readDraftFromDom();
+              const idx = parseInt(sel.getAttribute('data-wcb-type-row'), 10);
+              if (draftCustom[idx]) {
+                const nextType = sel.value === 'income' ? 'income' : 'expense';
+                draftCustom[idx].type = nextType;
+                const curCat = draftCustom[idx].categoryId ? getCategory(draftCustom[idx].categoryId) : null;
+                if (!curCat || curCat.kind !== nextType) {
+                  draftCustom[idx].categoryId = null;
+                  draftCustom[idx].subcategoryId = null;
+                }
+              }
+              paint();
+            });
+          });
+
+          container.querySelectorAll('[data-wcb-cat-row]').forEach(sel => {
+            sel.addEventListener('change', () => {
+              readDraftFromDom();
+              const idx = parseInt(sel.getAttribute('data-wcb-cat-row'), 10);
+              if (draftCustom[idx]) {
+                draftCustom[idx].categoryId = sel.value || null;
+                draftCustom[idx].subcategoryId = null;
+              }
+              paint();
+            });
+          });
+
+          container.querySelectorAll('[data-wp-add]').forEach(btn => {
+            btn.addEventListener('click', () => {
+              readDraftFromDom();
+              const key = btn.getAttribute('data-wp-add');
+              draft[key].items.push({
+                id: `wp_${key}_${Date.now()}`,
+                type: 'expense',
+                description: '',
+                amount: 0,
+                accountId: null,
+                subaccountId: null,
+                categoryId: null,
+                subcategoryId: null,
+                status: 'posted',
+              });
+              paint();
+            });
+          });
+
+          container.querySelectorAll('[data-wp-del]').forEach(btn => {
+            btn.addEventListener('click', () => {
+              readDraftFromDom();
+              const [key, idxStr] = btn.getAttribute('data-wp-del').split(':');
+              const idx = parseInt(idxStr, 10);
+              if (draft[key] && draft[key].items.length > 1) {
+                draft[key].items.splice(idx, 1);
+                paint();
+              }
+            });
+          });
+
+          container.querySelectorAll('[data-wp-type-row]').forEach(sel => {
+            sel.addEventListener('change', () => {
+              readDraftFromDom();
+              const [key, idxStr] = sel.getAttribute('data-wp-type-row').split(':');
+              const idx = parseInt(idxStr, 10);
+              if (draft[key]?.items?.[idx]) {
+                const nextType = sel.value === 'income' ? 'income' : 'expense';
+                draft[key].items[idx].type = nextType;
+                const curCat = draft[key].items[idx].categoryId ? getCategory(draft[key].items[idx].categoryId) : null;
+                if (!curCat || curCat.kind !== nextType) {
+                  draft[key].items[idx].categoryId = null;
+                  draft[key].items[idx].subcategoryId = null;
+                }
+              }
+              paint();
+            });
+          });
+
+          container.querySelectorAll('[data-wp-cat-row]').forEach(sel => {
+            sel.addEventListener('change', () => {
+              readDraftFromDom();
+              const [key, idxStr] = sel.getAttribute('data-wp-cat-row').split(':');
+              const idx = parseInt(idxStr, 10);
+              if (draft[key]?.items?.[idx]) {
+                draft[key].items[idx].categoryId = sel.value || null;
+                draft[key].items[idx].subcategoryId = null;
+              }
+              paint();
+            });
+          });
+
+          container.querySelector('#btn-wp-save')?.addEventListener('click', () => {
+            readDraftFromDom();
+            const norm = normalizeWidgetPresetsObj({ presets: draft, customButtons: draftCustom });
+            widgetPresets.presets = norm.presets;
+            widgetPresets.customButtons = norm.customButtons;
+            saveWidgetPresets({ triggerSync: true, touchTs: true });
+            syncDailyStatsSnapshotToAndroid();
+            showToast('Configurazione widget salvata e sincronizzata!', 'success');
+            paint();
+          });
+        };
+
+        paint();
       }
 
       function renderSettingsLogs(container) {
@@ -18350,7 +19565,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 </div>
                 <p class="text-xs text-[var(--muted-foreground)]">
                   ${connected
-                    ? `Account: ${esc(syncMeta.session?.user?.email || '')}${syncMeta.lastSyncAt ? ` · Ultima sincronizzazione: ${fmtDate(syncMeta.lastSyncAt.slice(0, 10))} alle ${fmtTimeShort(syncMeta.lastSyncAt)}` : ' · Non ancora sincronizzato'}`
+                    ? `Account: ${esc(syncMeta.session?.user?.email || '')}${syncMeta.lastSyncAt ? ` · Ultima sincronizzazione: ${fmtDate(localDateISOFromDate(new Date(syncMeta.lastSyncAt)))} alle ${fmtTimeShort(syncMeta.lastSyncAt)}` : ' · Non ancora sincronizzato'}`
                     : 'Collega il tuo progetto gratuito Supabase per sincronizzare conti, categorie, budget e movimenti tra PC e telefono.'}
                 </p>
                 ${syncRuntime.lastError ? `<p class="text-xs pt-1" style="color: var(--error);">${esc(syncRuntime.lastError)}</p>` : ''}
@@ -18765,14 +19980,14 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         });
 
         container.querySelector('#btn-share-json')?.addEventListener('click', () => {
-          const backupPayload = { ...data, notifSettings };
+          const backupPayload = { ...data, notifSettings, widgetPresets };
           const filename = `gestione-spese-backup-${todayISO()}.json`;
           const jsonText = JSON.stringify(backupPayload, null, 2);
           shareTextFile(filename, 'application/json', jsonText, `Backup Gestione Spese (${todayISO()})`);
         });
 
         container.querySelector('#btn-export-json')?.addEventListener('click', () => {
-          const backupPayload = { ...data, notifSettings };
+          const backupPayload = { ...data, notifSettings, widgetPresets };
           const filename = `gestione-spese-backup-${todayISO()}.json`;
           const jsonText = JSON.stringify(backupPayload, null, 2);
           saveTextFile(filename, 'application/json', jsonText, 'Backup JSON scaricato');
@@ -18780,6 +19995,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
         container.querySelector('#input-import-json')?.addEventListener('change', (e) => {
           const file = e.target.files?.[0];
+          e.target.value = '';
           if (!file) return;
           const reader = new FileReader();
           reader.onload = () => {
@@ -18789,6 +20005,50 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
                 throw new Error('Struttura non valida');
               }
               const norm = normalizeData(parsed);
+              const restoreTs = nowISO();
+
+              // Record deletions for any previously local IDs missing in the restored backup
+              const nextAccIds = new Set(norm.accounts.map(a => a.id));
+              const nextSubAccIds = new Set(norm.accounts.flatMap(a => (a.subaccounts || []).map(s => s.id)));
+              const nextCatIds = new Set(norm.categories.map(c => c.id));
+              const nextSubCatIds = new Set(norm.categories.flatMap(c => (c.subcategories || []).map(s => s.id)));
+              const nextBudIds = new Set(norm.budgets.map(b => b.id));
+              const nextTxIds = new Set([
+                ...norm.transactions.map(t => t.id),
+                ...(norm.scheduled || []).map(r => r.id),
+                ...(norm.rules || []).map(rl => rl.id),
+              ]);
+              for (const a of data.accounts) {
+                for (const s of a.subaccounts || []) if (!nextSubAccIds.has(s.id)) recordDelete('subaccounts', s.id);
+                if (!nextAccIds.has(a.id)) recordDelete('accounts', a.id);
+              }
+              for (const c of data.categories) {
+                for (const s of c.subcategories || []) if (!nextSubCatIds.has(s.id)) recordDelete('subcategories', s.id);
+                if (!nextCatIds.has(c.id)) recordDelete('categories', c.id);
+              }
+              for (const b of data.budgets) if (!nextBudIds.has(b.id)) recordDelete('budgets', b.id);
+              for (const t of data.transactions) if (!nextTxIds.has(t.id)) recordDelete('transactions', t.id);
+              for (const r of data.scheduled || []) if (!nextTxIds.has(r.id)) recordDelete('transactions', r.id);
+              for (const rl of data.rules || []) if (!nextTxIds.has(rl.id)) recordDelete('transactions', rl.id);
+
+              // Touch updatedAt on restored items and clear tombstones for restored IDs so LWW sync uploads them cleanly
+              const clearTomb = (tbl, id) => { if (syncMeta.recentTombstones?.[tbl]) delete syncMeta.recentTombstones[tbl][id]; };
+              for (const a of norm.accounts) {
+                a.updatedAt = restoreTs;
+                clearTomb('accounts', a.id);
+                for (const s of a.subaccounts || []) { s.updatedAt = restoreTs; clearTomb('subaccounts', s.id); }
+              }
+              for (const c of norm.categories) {
+                c.updatedAt = restoreTs;
+                clearTomb('categories', c.id);
+                for (const s of c.subcategories || []) { s.updatedAt = restoreTs; clearTomb('subcategories', s.id); }
+              }
+              for (const b of norm.budgets) { b.updatedAt = restoreTs; clearTomb('budgets', b.id); }
+              for (const t of norm.transactions) { t.updatedAt = restoreTs; clearTomb('transactions', t.id); }
+              for (const r of norm.scheduled || []) { r.updatedAt = restoreTs; clearTomb('transactions', r.id); }
+              for (const rl of norm.rules || []) { rl.updatedAt = restoreTs; clearTomb('transactions', rl.id); }
+              saveSyncMeta();
+
               data.accounts = norm.accounts;
               data.categories = norm.categories;
               data.budgets = norm.budgets;
@@ -18796,7 +20056,10 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
               data.scheduled = norm.scheduled || [];
               data.rules = norm.rules || [];
               if (parsed.notifSettings && typeof parsed.notifSettings === 'object') {
-                applyNotifSettingsSnapshot({ ...parsed.notifSettings, updatedAt: nowISO() });
+                applyNotifSettingsSnapshot({ ...parsed.notifSettings, updatedAt: restoreTs });
+              }
+              if (parsed.widgetPresets && typeof parsed.widgetPresets === 'object') {
+                applyWidgetPresetsSnapshot({ ...parsed.widgetPresets, updatedAt: restoreTs });
               }
               ui.expandedAccounts = new Set(data.accounts.map(a => a.id));
               persistData();
@@ -19683,7 +20946,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         const hasOtaReady = st.status === 'ota_ready';
 
         const lastCheckedLabel = st.lastCheckedAt
-          ? `${fmtDate(new Date(st.lastCheckedAt).toISOString().slice(0, 10))} alle ${fmtTimeShort(new Date(st.lastCheckedAt).toISOString())}`
+          ? `${fmtDate(localDateISOFromDate(new Date(st.lastCheckedAt)))} alle ${fmtTimeShort(new Date(st.lastCheckedAt).toISOString())}`
           : 'Mai controllato';
 
         const statusDot = isChecking || isDownloading
@@ -19904,13 +21167,16 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
       document.getElementById('btn-open-settings').addEventListener('click', () => {
         if (ui.view === 'settings') {
+          isNavigatingBack = true;
           ui.view = ui.lastMainView || 'overview';
+          render();
+          isNavigatingBack = false;
         } else {
           ui.lastMainView = ui.view;
           ui.view = 'settings';
           ui.settingsTab = 'menu';
+          render();
         }
-        render();
         window.scrollTo(0, 0);
       });
 
@@ -19956,10 +21222,12 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         renderSyncPill();
       });
 
-      const handleAppBackground = () => {
+      const handleAppBackground = (isExternalFlow = false) => {
+        if (typeof flushPendingDataSave === 'function') flushPendingDataSave();
         if (!authConfig.enabled) return;
         authRuntime.backgroundedAt = Date.now();
-        if (authConfig.autoLockMinutes === 0 && !authRuntime.locked) {
+        authRuntime.externalFlowBg = Boolean(isExternalFlow);
+        if (authConfig.autoLockMinutes === 0 && !isExternalFlow && !authRuntime.locked) {
           lockApp(false);
         }
       };
@@ -19975,16 +21243,24 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           }
         } else if (authRuntime.backgroundedAt > 0 && authConfig.autoLockMinutes >= 0) {
           const elapsed = Date.now() - authRuntime.backgroundedAt;
-          if (elapsed >= authConfig.autoLockMinutes * 60000) {
+          const thresholdMs = authConfig.autoLockMinutes === 0
+            ? (authRuntime.externalFlowBg ? 90000 : 0)
+            : authConfig.autoLockMinutes * 60000;
+          if (elapsed >= thresholdMs) {
             lockApp(true);
           }
         }
         authRuntime.backgroundedAt = 0;
+        authRuntime.externalFlowBg = false;
       };
 
+      window.addEventListener('pagehide', () => {
+        if (typeof flushPendingDataSave === 'function') flushPendingDataSave();
+      });
       document.addEventListener('visibilitychange', () => {
+        if (document.hidden && typeof flushPendingDataSave === 'function') flushPendingDataSave();
         if (window.AndroidBridge) return; // Android uses native onStop / onResume hooks
-        if (document.hidden) handleAppBackground();
+        if (document.hidden) handleAppBackground(false);
         else handleAppForeground();
       });
 
@@ -20057,10 +21333,28 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         return false;
       };
 
-      // Android native callbacks for live bank notification capture, OTA/APK updates & resume refresh
+      // Hosted Web / PWA browser Back gesture support (prevents accidental PWA exit when a modal or subview is open)
+      if (!window.AndroidBridge && window.history && typeof window.history.pushState === 'function') {
+        try {
+          window.history.replaceState({ gsGuard: 1 }, '');
+          window.history.pushState({ gsGuard: 2 }, '');
+          window.addEventListener('popstate', () => {
+            const handled = window.__handleAndroidBack();
+            if (handled) {
+              try { window.history.pushState({ gsGuard: 2 }, ''); } catch (_) {}
+            }
+          });
+        } catch (_) {}
+      }
+
+      // Android native callbacks for live bank notification capture, home widget triggers, OTA/APK updates & resume refresh
       window.__onBankNotificationsCaptured = () => {
         drainAndroidNotificationQueue(true);
         renderSyncPill();
+      };
+      window.__onWidgetTriggersQueued = () => {
+        const added = drainWidgetPendingTriggers(true);
+        if (added > 0) render();
       };
       window.__canAutoReloadForOta = () => {
         return !authRuntime.locked && !authRuntime.onboarding && !authRuntime.recoveryOpen && modalRoot.classList.contains('hidden') && syncRuntime.status !== 'syncing' && !hasPendingLocalDeletes();
@@ -20085,11 +21379,12 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         renderSyncPill();
         showToast(granted ? 'Notifiche app attivate!' : 'Permesso notifiche non concesso', granted ? 'success' : 'error');
       };
-      window.__onAndroidBackground = () => {
-        handleAppBackground();
+      window.__onAndroidBackground = (isExternalFlow) => {
+        handleAppBackground(Boolean(isExternalFlow));
       };
       window.__onAndroidResume = () => {
         pushNotifSettingsToAndroid(notifSettings);
+        pushWidgetPresetsToAndroid(widgetPresets, false);
         refreshAppUpdateState();
         if (authRuntime.onboarding || authRuntime.recoveryOpen) {
           renderAuthOverlay();
@@ -20097,22 +21392,28 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
           handleAppForeground();
         }
         const dueCount = processDueScheduledTransactions(true);
-        const notifCount = drainAndroidNotificationQueue(true);
+        const notifCount = drainAndroidNotificationQueue(true, { skipRender: true });
+        const widgetCount = drainWidgetPendingTriggers(true);
         const rulesCount = processDueTransferRules(true);
         syncDailyStatsSnapshotToAndroid();
         renderSyncPill();
-        if ((dueCount > 0 || rulesCount > 0 || notifCount === 0) && ui.view === 'settings' && (ui.settingsTab === 'security' || ui.settingsTab === 'notifications' || ui.settingsTab === 'updates' || ui.settingsTab === 'menu')) {
-          render();
-        } else if (dueCount > 0 || rulesCount > 0) {
+        const anyIngested = (dueCount + notifCount + widgetCount + rulesCount) > 0;
+        if (anyIngested || (ui.view === 'settings' && (ui.settingsTab === 'security' || ui.settingsTab === 'notifications' || ui.settingsTab === 'widget' || ui.settingsTab === 'updates' || ui.settingsTab === 'menu'))) {
           render();
         }
       };
+
+      // Sync widget quick-button presets to Android native storage
+      pushWidgetPresetsToAndroid(widgetPresets, true);
 
       // Process any scheduled expenses/transfers that are due today or earlier
       processDueScheduledTransactions(true);
 
       // Ingest any bank notifications captured while the app was closed
-      drainAndroidNotificationQueue(true);
+      drainAndroidNotificationQueue(true, { skipRender: true });
+
+      // Ingest any quick expenses triggered from the Android Home Screen widget while the app was closed
+      drainWidgetPendingTriggers(true);
 
       // Process any due transfer rules (balance top-up, offset C+A=0 & cap sweep)
       processDueTransferRules(true);
@@ -20126,7 +21427,7 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
         if (created > 0) render();
       }, 60000);
 
-      // Keep Android daily alert stats snapshot fresh for end-of-day alarms
+      // Keep Android daily alert stats snapshot & Home widget fresh
       syncDailyStatsSnapshotToAndroid();
 
       // Show toast if an OTA update was just applied automatically
@@ -20139,6 +21440,18 @@ ${sharedStrings.map(s => `<si><t xml:space="preserve">${xmlEsc(s)}</t></si>`).jo
 
       initSelectPickerObserver();
       render();
+
+      // Signal native OTA watchdog that the HTML/JS bundle booted and rendered cleanly
+      try {
+        window.AndroidBridge?.markAppBootHealthy?.();
+      } catch (_) {}
+
+      // Register offline Service Worker on hosted Web / GitHub Pages PWA
+      if (!window.AndroidBridge && 'serviceWorker' in navigator && window.location && /^https?:/i.test(window.location.protocol)) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('./sw.js').catch(() => {});
+        });
+      }
 
       // Check if opened directly from an email password reset link, voice shortcut, or shared text
       let openedFromRecoveryLink = false;
